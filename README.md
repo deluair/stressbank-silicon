@@ -4,9 +4,9 @@
 
 # stressbank-silicon
 
-**Zero-dependency raw Apple Silicon ARM64+NEON Mach-O engine for public-data macro bank stress testing: bank fixed-effects satellite panel regressions (`NCO_rate`, `PPNR_rate`) with Bank-Clustered and Driscoll-Kraay robust standard errors, dynamic 9-quarter Federal Reserve 2026 DFAST scenario projections, capital bridges, and correlated Monte Carlo macro stress fans.**
+**Standalone Apple Silicon ARM64+NEON Mach-O engine for public-data macro bank stress testing: bank fixed-effects satellite panel regressions (`NCO_rate`, `PPNR_rate`) with Bank-Clustered and Driscoll-Kraay robust standard errors, dynamic 9-quarter Federal Reserve 2026 DFAST scenario projections, contemporaneous aggregate capital bridges, and correlated Monte Carlo macro stress fans.**
 
-A standalone Python-to-ARM64 compiler ([`compiler/emit_stressbank.py`](compiler/emit_stressbank.py)) emits a **16,768-byte** Apple Silicon Mach-O executable ([`dist/stressbank_arm64`](dist/stressbank_arm64)) with **zero libc/libm imports** (`nm -u` empty, `rc=0`), **1,104 genuine NEON `.2d` FP64 SIMD opcodes**, custom zero-libm IEEE-754 transcendental kernels (`vec_log` `< 2.6e-16` max rel err, `vec_cos`/`vec_sin` `1.11e-16` max abs err), and direct Darwin `svc #0x80` syscalls.
+A standalone Python-to-ARM64 compiler ([`compiler/emit_stressbank.py`](compiler/emit_stressbank.py)) emits a **16,768-byte** single-page Apple Silicon Mach-O executable ([`dist/stressbank_arm64`](dist/stressbank_arm64)) with **zero imported libc/libm symbols** (`nm -u` empty, `rc=0`; macOS `dyld` requires an `LC_LOAD_DYLIB` entry for `/usr/lib/libSystem.B.dylib` for a launchable Mach-O, while zero external symbols are imported or called), **628 NEON `.2d` FP64 arithmetic opcodes** (`781` total `.2d` ops, `175` `.16b` ops), custom IEEE-754 transcendental kernels (`vec_log` `< 2.1e-16` max rel err including subnormals down to `5e-324`; `vec_cos`/`vec_sin` `< 6.7e-16` max abs err over `[-2^19, +2^19]`), and direct Darwin `svc #0x80` syscalls.
 
 > **Critical Regulatory Boundary:** `stressbank-silicon` is an **independent public-data research stress-testing engine** estimated on public FDIC Call Report filings (`2006 Q2–2025 Q4`) and official public Federal Reserve 2026 DFAST macro scenarios. It does **NOT** replicate the Federal Reserve's confidential FR Y-14 loan-level models, Global Market Shock (GMS) trading/counterparty modules, or supervisory DFAST outcomes.
 
@@ -18,105 +18,109 @@ A standalone Python-to-ARM64 compiler ([`compiler/emit_stressbank.py`](compiler/
   <img src="assets/stressbank_benchmark.png" alt="stressbank-silicon 25,000-MC Stress Fan Benchmarks and 2026 DFAST Severely Adverse Projections" width="100%">
 </p>
 
-### 1. Interleaved Performance Benchmarks (Apple M5, Single Core)
+### 1. Interleaved Fair Performance Benchmarks (Apple M5, Single Core)
 
-All compiled binaries execute the exact same algorithm, binary Structure-of-Arrays I/O format (`STB1` -> `STBO`), input validation, TOCTOU-free aliasing guard, and hardware timer boundaries (`CNTVCT_EL0` / live `CNTFRQ_EL0`, overflow-safe integer nanosecond conversion), measured as the **median of 7 interleaved rounds** after warmup (source: [`data/benchmark_results.json`](data/benchmark_results.json)):
+All three compiled binaries execute the **exact same algorithm and optimizations** with zero baseline handicaps: identical Structure-of-Arrays I/O (`STB1` → `STBO`), identical private-copy TOCTOU-free input reads and deferred `ftruncate`, identical `0x7FF` input + post-compute output finiteness guards, identical precomputed `1/RWA`, `cap0`, `1/total_rwa`, and `1/n_banks` inside the exact same `CNTVCT_EL0` timer boundaries, and identical 2-wide NEON polynomial `vec_log`/`vec_sincos` kernels in `stressbank_c_simd`. All four engines (including Python) are measured as the **median of 7 interleaved rounds** after warmup (source: [`data/benchmark_results.json`](data/benchmark_results.json)):
 
-#### Workload A: Real 94-Bank FDIC Panel + 1,000-MC Stress Fan (`7,152` panel obs + `847,692` bank-quarter projections)
+#### Workload A: Real 94-Bank FDIC Panel + 1,000-MC Stress Fan (`6,919` panel obs + `847,692` bank-quarter projections)
 
 | Engine | Implementation | Binary Size | Live `CNTFRQ_EL0` | Median Compute (ms) | Throughput (M B-Q/s) | Speedup (`arm64` vs) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`dist/stressbank_arm64`** | **Raw Python-emitted AArch64+NEON (0 libc/libm)** | **16,768 B** | **24,000,000 Hz** | **0.918 ms** | **923.66 M/s** | **1.00× (baseline)** |
-| `baselines/c/stressbank_c_simd` | Matched NEON-C (`clang -O3 -mcpu=native`) | 50,656 B | 1,000,000,000 Hz | 1.059 ms | 800.63 M/s | **1.15× faster** |
-| `baselines/c/stressbank_c` | Matched Scalar-C (`clang -O3 -fno-tree-vectorize -fno-slp-vectorize`) | 50,656 B | 1,000,000,000 Hz | 1.863 ms | 455.11 M/s | **2.03× faster** |
-| `python/stressbank_oracle.py` | Independent NumPy / SciPy Reference Oracle | — | `perf_counter_ns` | 85.090 ms | 9.96 M/s | **92.72× faster** |
+| **`dist/stressbank_arm64`** | **Raw Python-emitted AArch64+NEON (0 imported symbols)** | **16,768 B** | **24,000,000 Hz** | **0.790 ms** | **1,072.46 M/s** | **1.00× (baseline)** |
+| `baselines/c/stressbank_c_simd` | Fair NEON-C (`clang -O3 -mcpu=native`, matched NEON math) | 50,720 B | 1,000,000,000 Hz | 0.914 ms | 927.30 M/s | **1.16× faster** |
+| `baselines/c/stressbank_c` | Fair Scalar-C (`clang -O3 -fno-tree-vectorize -fno-slp-vectorize`) | 50,816 B | 1,000,000,000 Hz | 1.944 ms | 436.16 M/s | **2.46× faster** |
+| `python/stressbank_oracle.py` | Independent NumPy Reference Oracle | — | `perf_counter_ns` | 104.128 ms | 8.14 M/s | **131.74× faster** |
 
-#### Workload B: Large-Scale Stress Fan (`94` banks × `25,000` MC scenarios = `21,151,692` bank-quarter projections)
+#### Workload B: Large-Scale Stress Fan (`94` banks × `25,000` MC scenarios = `21,151,692` bank-quarter projections, 7 interleaved rounds each)
 
 | Engine | Median Compute (ms) | Stage 1 FE+SE (ms) | Stage 3 MC Fan (ms) | Throughput (M B-Q/s) | Speedup (`arm64` vs) | Max Abs MC CET1 Parity |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`dist/stressbank_arm64`** | **21.848 ms** | 0.131 ms | **21.715 ms** | **968.13 M/s** | **1.00×** | — |
-| `baselines/c/stressbank_c_simd` | 27.789 ms | 0.069 ms | 27.719 ms | 761.16 M/s | **1.27× faster** | `2.78e-17` |
-| `baselines/c/stressbank_c` | 49.178 ms | 0.090 ms | 49.085 ms | 430.11 M/s | **2.25× faster** | `2.22e-16` |
-| `python/stressbank_oracle.py` | 2,474.112 ms | — | — | 8.55 M/s | **113.24× faster** | `1.11e-16` |
+| **`dist/stressbank_arm64`** | **18.522 ms** | **0.059 ms** | **18.463 ms** | **1,141.98 M/s** | **1.00×** | — |
+| `baselines/c/stressbank_c_simd` | 21.320 ms | 0.060 ms | 21.252 ms | 992.10 M/s | **1.15× faster** | `2.50e-16` |
+| `baselines/c/stressbank_c` | 46.323 ms | 0.100 ms | 46.221 ms | 456.61 M/s | **2.50× faster** | `5.55e-17` |
+| `python/stressbank_oracle.py` | 2,546.921 ms | — | — | 8.31 M/s | **137.51× faster** | `1.67e-16` |
 
 > **Apple Silicon Timer Accounting (`CNTFRQ_EL0`):** Binaries linked with macOS 15+ SDK (`clang`) read ARMv8.6 Enhanced Counter `1,000,000,000 Hz` ticks from `CNTVCT_EL0`, whereas macOS 14 SDK Mach-Os (`dist/stressbank_arm64`) read `24,000,000 Hz`. Every binary writes its own live `CNTFRQ_EL0` into the `STBO` header, and benchmark conversion uses overflow-safe integer arithmetic `(ticks // f) * 1e9 + ((ticks % f) * 1e9) // f`.
 
 ---
 
-### 2. Primary-Source Panel & YTD-to-Quarterly Call Report Conversion
+### 2. Primary-Source Panel, YTD Conversion & External Cross-Validation
 
-All raw and derived inputs are cryptographically pinned via SHA-256 in [`data/manifest.json`](data/manifest.json) (16 pinned files, zero mock data):
-- **FDIC BankFind Financial API (`2006 Q1–2025 Q4`):** Quarterly Call Reports for the **94 largest US commercial banks** with valid 2025 Q4 balance sheets and `>= 20` clean panel quarters (`$20.68T` assets, `$10.35T` gross loans, `$12.88T` RWA, `13.88%` RWA-weighted starting CET1; `7,152` clean bank-quarter observations across `79` consecutive quarters `2006 Q2–2025 Q4`).
-- **Explicit YTD-to-Quarterly Flow Conversion:** FDIC Call Report income-statement items (`INTINC`, `EINTEXP`, `NONII`, `NONIX`, `NTLNLS`, `ELNATR`) are reported as **Year-to-Date (YTD) cumulative flows**. [`scripts/fetch_data.py`](scripts/fetch_data.py) explicitly converts YTD flows to standalone quarters (`Q1 = YTD1`, `Q2 = YTD2 - YTD1`, `Q3 = YTD3 - YTD2`, `Q4 = YTD4 - YTD3`, requiring consecutive same-year prior-quarter observations), cross-checking YTD-differenced `NTLNLS` against FDIC's `NTLNLSQ` field (**`98.683%`** exact match within `$2k` rounding across `7,668` bank-quarters; `164` M&A/restatement jump observations with `|ΔASSET| > 50%` or extreme outliers filtered out).
-- **Federal Reserve 2026 Final Supervisory Stress Test Scenarios:** Official `2026_Final_Historic_Domestic.csv`, `2026_Final_Supervisory_Baseline_Domestic.csv`, and `2026_Final_Supervisory_Severely_Adverse_Domestic.csv` (9-quarter window `2026 Q1–2028 Q1`, peak Severely Adverse unemployment `10.0%`, trough Real GDP `-5.4%`, peak BBB–10Y spread `5.7%`, trough 4Q HPI growth `-18.6%`), plus `public_results_DFAST_2026.csv`, Federal Reserve Charge-Off Release (`chgallsa.htm`), and FRED verification series (`UNRATE`, `GDPC1`, `DGS10`, `DGS3MO`, `BAMLC0A4CBBB`).
+All 16 raw and derived files are cryptographically pinned via SHA-256 in [`data/manifest.json`](data/manifest.json) (enforcing exact 16-file set coverage, zero duplicates, zero mock data):
+- **FDIC BankFind Financial API (`2006 Q1–2025 Q4`):** Quarterly Call Reports for the **94 largest US commercial banks** with valid 2025 Q4 balance sheets and `>= 20` clean panel quarters (`$20.68T` assets, `$10.35T` gross loans, `$12.88T` RWA, `13.88%` RWA-weighted starting CET1; **`6,919`** clean bank-quarter observations across `79` consecutive quarters `2006 Q2–2025 Q4`).
+- **Strict YTD-to-Quarterly Flow Conversion & M&A/Restatement Filtering:** FDIC Call Report income-statement items (`INTINC`, `EINTEXP`, `NONII`, `NONIX`, `NTLNLS`; `ELNATR` is retained in raw archival records only) are reported as **Year-to-Date (YTD) cumulative flows**. `convert_ytd_to_quarterly` in [`scripts/fetch_data.py`](scripts/fetch_data.py) converts YTD flows to standalone quarters (`Q1 = YTD1`, `Q2 = YTD2 - YTD1`, `Q3 = YTD3 - YTD2`, `Q4 = YTD4 - YTD3`, requiring consecutive same-year prior-quarter observations) and cross-checks YTD-differenced `NTLNLS` against FDIC's quarterly `NTLNLSQ` field (`98.683%` exact match within `$2k` across `7,668` bank-quarters). Observations are strictly filtered for both current and lagged cleanliness: **`302`** missing-flow records, **`197`** YTD-vs-`NTLNLSQ` mismatch (`> $2k`) current/lag pairs (eliminating merger-restatement artifacts such as Citibank 2011 Q3/Q4), **`131`** current M&A balance-sheet jump (`> 50% q/q`) or rate-outlier records, **`63`** lag quarters originating from `> 50%` balance-sheet jumps, and **`159`** low-loan-share (`< 10%` loans/assets) records are excluded.
+- **Federal Reserve 2026 Final DFAST Scenarios & Substantive External Cross-Validation:** Official `2026_Final_Historic_Domestic.csv`, `2026_Final_Supervisory_Baseline_Domestic.csv`, `2026_Final_Supervisory_Severely_Adverse_Domestic.csv` (peak Severely Adverse unemployment `10.0%`, trough Real GDP `-5.4%`, peak BBB–10Y spread `5.7%`, trough 4Q HPI growth `-18.6%`), and `public_results_DFAST_2026.csv`. Every pinned external series is substantively cross-checked in [`scripts/fetch_data.py`](scripts/fetch_data.py) and `panel_summary.json`:
+  - **FRED vs Fed Historic (`2006 Q1–2025 Q4`, `n=80`):** `UNRATE` `r = 0.9999` (`MAD = 0.025 pp`), `DGS3MO` `r = 0.9998` (`MAD = 0.066 pp`), `GDPC1` annualized QoQ growth `r = 0.9994` (`MAD = 0.093 pp`), `DGS10` `r = 0.9967` (`MAD = 0.082 pp`), and `BAMLC0A4CBBB` ICE BofA BBB OAS vs Fed BBB–10Y spread (`2023 Q4–2025 Q4`, `n=9`) `r = 0.9391` (`mean 1.13% vs 1.24%`).
+  - **FDIC 94-Bank Panel vs Fed Commercial Bank Charge-Off Release (`fed_chgallsa.htm`, `2006 Q2–2025 Q4`, `n=79`):** Loan-weighted annualized panel NCO rate correlates **`r = 0.9761`** with the Federal Reserve's official `TOTAL` all-commercial-banks charge-off rate (`mean 0.81% vs 0.84%`, `MAD = 0.10 pp`).
 
 ---
 
-### 3. Satellite Panel Regression Estimates (`dist/stressbank_arm64` = `statsmodels.OLS` to `< 3e-15`)
+### 3. Satellite Panel Regression Estimates (`dist/stressbank_arm64` Verified Directly vs `statsmodels.OLS` + Independent DK-4 to `< 4e-15`)
 
-Estimated via within-bank fixed effects on all `94` banks (`7,152` obs, `2006 Q2–2025 Q4`). Both **Bank-Clustered** and **Driscoll-Kraay (1998) Lag-4** cross-sectionally and serially robust standard errors are computed directly inside `dist/stressbank_arm64`:
+Estimated via within-bank fixed effects on all `94` banks (`6,919` clean obs, `2006 Q2–2025 Q4`). Both **Bank-Clustered** and **Driscoll-Kraay (1998) Lag-4** standard errors are computed directly inside `dist/stressbank_arm64` and verified directly against `statsmodels.OLS` (`nco_theta` max diff `3.77e-15`, `ppnr_theta` `6.11e-16`, `nco_se_bank` `7.36e-16`, `ppnr_se_bank` `4.02e-16`) and an independent FWL Bartlett-kernel Lag-4 DK implementation (`nco_se_dk` `1.65e-15`, `ppnr_se_dk` `6.52e-16`):
 
-| Regressor (Quarterly Rate Equation) | `NCO_rate` Coef | `NCO` SE (Bank) | `NCO` SE (DK-4) | `PPNR_rate` Coef | `PPNR` SE (Bank) | `PPNR` SE (DK-4) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Lagged Dependent Variable (`y_{i,t-1}`) | `+0.504087` | `0.073619` (`t=6.85`) | `0.065856` (`t=7.65`) | `+0.393319` | `0.073755` (`t=5.33`) | `0.068969` (`t=5.70`) |
-| Unemployment Rate (`%`) | `+1.048e-4` | `2.989e-5` (`t=3.51`) | `5.827e-5` (`t=1.80`) | `-8.543e-6` | `1.887e-5` (`t=-0.45`) | `2.745e-5` (`t=-0.31`) |
-| Real GDP Growth (ann. `%`) | `+3.215e-6` | `3.946e-6` (`t=0.81`) | `8.001e-6` (`t=0.40`) | `+3.917e-6` | `4.962e-6` (`t=0.79`) | `3.655e-6` (`t=1.07`) |
-| BBB–10Y Corporate Spread (`%`) | `+1.226e-4` | `3.672e-5` (`t=3.34`) | `7.012e-5` (`t=1.75`) | `-1.796e-4` | `7.512e-5` (`t=-2.39`) | `7.231e-5` (`t=-2.48`) |
-| 10Y–3M Treasury Slope (`%`) | `+5.056e-5` | `2.345e-5` (`t=2.16`) | `7.866e-5` (`t=0.64`) | `+5.015e-5` | `3.315e-5` (`t=1.51`) | `4.532e-5` (`t=1.11`) |
-| 4-Quarter HPI Growth (`%`) | `-4.114e-5` | `6.430e-6` (`t=-6.40`) | `1.206e-5` (`t=-3.41`) | `-1.941e-5` | `8.771e-6` (`t=-2.21`) | `8.458e-6` (`t=-2.29`) |
-| **Within-$R^2$** | **`0.4241`** | — | — | **`0.1749`** | — | — |
+| Regressor (Quarterly Rate Equation) | `NCO_rate` Coef | `NCO` SE (Bank) | `NCO` SE (DK-4) | `NCO` DK/Bank | `PPNR_rate` Coef | `PPNR` SE (Bank) | `PPNR` SE (DK-4) | `PPNR` DK/Bank |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lagged Dependent (`y_{i,t-1}`) | `+0.509671` | `0.080119` (`t=6.36`) | `0.071650` (`t=7.11`) | `0.89×` | `+0.439438` | `0.080965` (`t=5.43`) | `0.080193` (`t=5.48`) | `0.99×` |
+| Unemployment Rate (`%`) | `+1.045e-4` | `3.064e-5` (`t=3.41`) | `5.856e-5` (`t=1.78`) | `1.91×` | `-2.371e-6` | `1.805e-5` (`t=-0.13`) | `2.540e-5` (`t=-0.09`) | `1.41×` |
+| Real GDP Growth (ann. `%`) | `+3.797e-6` | `4.060e-6` (`t=0.94`) | `8.411e-6` (`t=0.45`) | `2.07×` | `+3.205e-6` | `5.158e-6` (`t=0.62`) | `3.597e-6` (`t=0.89`) | `0.70×` |
+| BBB–10Y Corporate Spread (`%`) | `+1.209e-4` | `3.983e-5` (`t=3.04`) | `7.078e-5` (`t=1.71`) | `1.78×` | `-2.000e-4` | `7.524e-5` (`t=-2.66`) | `8.058e-5` (`t=-2.48`) | `1.07×` |
+| 10Y–3M Treasury Slope (`%`) | `+4.814e-5` | `2.435e-5` (`t=1.98`) | `7.968e-5` (`t=0.60`) | `3.27×` | `+5.330e-5` | `3.015e-5` (`t=1.77`) | `4.101e-5` (`t=1.30`) | `1.36×` |
+| 4-Quarter HPI Growth (`%`) | `-4.049e-5` | `6.843e-6` (`t=-5.92`) | `1.264e-5` (`t=-3.20`) | `1.85×` | `-1.910e-5` | `8.445e-6` (`t=-2.26`) | `8.446e-6` (`t=-2.26`) | `1.00×` |
+| **Within-$R^2$** | **`0.4179`** | — | — | — | **`0.1858`** | — | — | — |
 
-Notice how **Driscoll-Kraay Lag-4 SEs** are `1.8×–3.3×` wider than bank-clustered SEs on aggregate macro regressors (`unemp_rate`, `bbb_spread`, `yield_slope`, `hpi_yoy`), properly reflecting cross-sectional dependence when all 94 banks experience the same quarterly macro shock.
+Bank-clustered SEs assume cross-bank independence; **Driscoll-Kraay Lag-4 SEs** account for common quarterly macro shocks and serial correlation up to lag 4. On `NCO_rate`, DK-4 SEs are **`1.78×–3.27×`** wider than bank-clustered SEs across all five aggregate macro regressors, whereas on `PPNR_rate` they range from **`0.70×`** (`real_gdp_growth`, where negative lag autocovariance offsets contemporaneous clustering) and **`1.00×`** (`hpi_yoy`) up to **`1.41×`** (`unemp_rate`).
 
 ---
 
 ### 4. Dynamic 9-Quarter Capital Bridge & Side-by-Side Comparison with Fed DFAST 2026
 
-Under the 9-quarter (`2026 Q1–2028 Q1`) capital bridge (`τ = 21%` asymmetric tax shield on positive pre-tax income, `λ_res = 4.0` quarters of forward CECL reserve build on rising `NCO_rate`, constant RWA/loans, zero dividend payout):
+Under the 9-quarter (`2026 Q1–2028 Q1`) capital bridge (`τ = 21%` asymmetric tax shield on positive pre-tax income, `λ_res = 4.0` quarters of forward CECL reserve build on rising `NCO_rate`, constant 2025 Q4 RWA/loans/assets, zero common-dividend payout):
 
 | Metric (9-Quarter Horizon: 2026 Q1–2028 Q1) | `stressbank-silicon` Baseline (94 Call Report Banks) | `stressbank-silicon` Sev. Adverse (94 Call Report Banks) | Published Fed DFAST 2026 Sev. Adverse (32 BHCs, Reference Only) |
 | :--- | ---: | ---: | ---: |
-| Starting RWA-Weighted CET1 Ratio | `13.88%` | `13.88%` | `12.80%` |
-| Minimum Stressed CET1 Trough | `13.88%` | **`13.67%`** (`-21.3 bps`) | `11.20%` (`-160.0 bps`) |
-| 9-Quarter Cumulative Credit Losses (`NCO`) | `$157.94B` (`1.53%` of loans) | **`$408.50B`** (`3.95%` of loans, **`2.59×`** Base) | `$624.90B` (`6.90%` of loans) |
-| 9-Quarter Cumulative PPNR | `$870.50B` | **`$769.66B`** (`-$100.84B` vs Base) | `$719.00B` |
-| Share of Banks Breaching `4.5%` / `7.0%` CET1 | `0.00%` / `0.00%` | `0.00%` / `0.00%` (`57 / 94` experience drawdown) | `0.00%` (all 32 stay above `4.5%`) |
+| Starting RWA-Weighted CET1 (`2025 Q4`, `q=0`) | `13.88%` (`13.8784%`) | `13.88%` (`13.8784%`) | `12.80%` |
+| **Contemporaneous Aggregate Min Projected CET1 (`min_{q=1..9} ΣCap / ΣRWA`)** | **`14.35%`** (`0.0 bps` decline) | **`14.06%`** (`0.0 bps` decline incl. inception) | `11.20%` (`-160.0 bps`) |
+| Contemporaneous Aggregate Ending CET1 (`2028 Q1`, `q=9`) | `18.16%` | `15.07%` | — |
+| RWA-Weighted Avg of Individual Bank Troughs (`Σ RWA_i · min_q CET1_i / Σ RWA`) | `13.88%` | `13.65%` (`-22.4 bps` vs start) | — |
+| 9-Quarter Cumulative Credit Losses (`NCO`) | `$153.53B` (`1.48%` of loans) | **`$402.55B`** (`3.89%` of loans, **`2.62×`** Base) | `$624.90B` (`6.90%` of loans) |
+| 9-Quarter Cumulative PPNR | `$864.30B` | **`$742.60B`** (`-$121.70B` vs Base) | `$719.00B` |
+| Share of Banks Breaching `4.5%` / `7.0%` CET1 | `0.00%` / `0.00%` | `0.00%` / `0.00%` (`57 / 94` draw down) | `0.00%` (`0/32`) / **`3.125%`** (`1/32`: First Citizens at `6.7%`) |
 
-- **1,000-Scenario Correlated Monte Carlo Fan (around 2026 Baseline via historical 2006–2025 AR(1) Cholesky shocks):** 9-quarter system credit losses span **`$109.69B`** (p05) → **`$161.55B`** (p50) → **`$219.56B`** (p95) → **`$243.04B`** (p99), confirming that the official Federal Reserve Severely Adverse scenario (`$408.50B`) sits far into the extreme tail beyond a `99th`-percentile Gaussian macro shock.
-- **Most-Stressed Commercial Banks under 2026 Severely Adverse (Public Satellite Model):** Flagstar Bank NA (`12.83% → 8.80%`, SCB proxy `4.04 pp`), SoFi Bank NA (`16.44% → 13.08%`, `3.35 pp`), TriState Capital Bank (`17.94% → 14.99%`, `2.95 pp`), United Community Bank (`12.34% → 9.43%`, `2.90 pp`), First Horizon Bank (`10.98% → 8.96%`, `2.02 pp`), EverBank NA (`12.37% → 10.41%`, `1.97 pp`), Citizens Bank NA (`12.27% → 10.82%`, `1.45 pp`), and BMO Bank NA (`14.74% → 13.62%`, `1.11 pp`).
+- **Contemporaneous Aggregate Path (`2025 Q4 → 2028 Q1`) vs Bank-Level Stress:** Because large money-center banks retain positive after-tax PPNR even in Q1 of the Severely Adverse scenario, the **contemporaneous aggregate CET1 path** rises monotonically from `13.88%` (`q=0`) → **`14.06%`** (`q=1` projected minimum) → `15.07%` (`q=9`), yielding **`0.0 bps`** aggregate drawdown including inception. By contrast, `57` of `94` individual banks experience positive capital drawdowns across different quarters, producing an RWA-weighted average of individual bank troughs of **`13.65%`** (`-22.4 bps`).
+- **1,000-Scenario Correlated Monte Carlo Fan (around 2026 Baseline via clipped `[0, 0.95]` 2006–2025 AR(1) Cholesky shocks):** 9-quarter system credit losses span **`$105.56B`** (`p05`) → **`$157.04B`** (`p50`) → **`$214.75B`** (`p95`) → **`$238.06B`** (`p99`), placing the public Severely Adverse projection (`$402.55B`) well above the Gaussian MC `p99` tail; contemporaneous aggregate projected min CET1 spans **`14.23%`** (`p01`) → **`14.35%`** (`p50`) → **`14.41%`** (`p99`).
+- **Top 8 Most-Stressed Commercial Banks under 2026 Severely Adverse (strictly sorted by SCB proxy, zero omissions):** Flagstar Bank NA (`12.83% → 8.27%`, SCB proxy `4.57 pp`), SoFi Bank NA (`16.44% → 13.12%`, `3.32 pp`), United Community Bank (`12.34% → 9.16%`, `3.17 pp`), TriState Capital Bank (`17.94% → 14.85%`, `3.09 pp`), First Horizon Bank (`10.98% → 8.87%`, `2.11 pp`), EverBank NA (`12.37% → 10.36%`, `2.01 pp`), Banc of California (`13.15% → 11.42%`, `1.74 pp`), and Santander Bank NA (`20.74% → 19.01%`, `1.73 pp`).
 
 ---
 
 ## Architecture, Math Probe & Hardened Binary Guarantees
 
-- **Binary Footprint:** `16,768 B` (`14,152 B` machine code across `3,538` AArch64 insns + `880 B` 16-byte splatted `__const` pool; SHA-256 `ff0e5ab511a932a243e3e3079e2752f4454966b055551eab14d2e01293640c72`).
-- **Zero External Symbol Imports:** `nm -u dist/stressbank_arm64` exits `0` with empty output; valid ad-hoc `codesign -vvv`; `otool -tvj` verified `1,104` NEON `.2d` + `221` NEON `.16b` ops, `0` `x18` touches, `0` invalid/UDF instructions, `0` unintended `sp`/`xzr` misuse.
-- **Shipped Zero-Libm Math Accuracy (`STBM` Probe, 1,001 dense points over `u ∈ [10⁻¹², 10¹²]`, `x ∈ [-250, 250]`):**
-  - `vec_log(u)`: IEEE-754 bit extraction + degree-19 odd Horner (`fmla.2d`) → **`2.51e-16`** max relative error.
-  - `vec_cos(x)` & `vec_sin(x)`: 3-part Cody-Waite `π/2` reduction + degree-15/16 Taylor + branchless quadrant sign XOR → **`1.11e-16`** max absolute error.
-  - End-to-end vs independent `statsmodels.OLS` + NumPy oracle: **`2.78e-15`** max abs diff on satellite coefficients, **`1.11e-16`** max abs diff on 1,000-scenario MC system CET1 troughs.
+- **Binary Footprint:** `16,768 B` (`14,348 B` machine code across `3,587` AArch64 insns + `928 B` 16-byte splatted `__const` pool; SHA-256 `d033a642fd1decb432e1fa31558e691bc1ca7869dba25a75ccb76fba3708d8d1`).
+- **Zero Imported Symbols (`nm -u` empty, `rc=0`):** Mach-O declares macOS `dyld`-required `LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib`, imports zero symbols, passes `codesign -vvv`, and passes operand-aware `otool -tvj` audit (`628` NEON `.2d` FP64 arithmetic ops, `781` total `.2d` ops, `175` `.16b` ops, `0` `x18` touches, `0` invalid/UDF insns, `0` unintended `sp`/`xzr`/`wzr` operands).
+- **Shipped Zero-Libm Math Accuracy (`STBM` Probe, 1,001 points spanning subnormals `5e-324` to `1e300` and `x ∈ [-524288, +524288]`):**
+  - `vec_log(u)`: branchless `2^54` subnormal normalization + IEEE-754 bit extraction + 2-way Estrin degree-19 odd poly → **`2.07e-16`** max rel error vs 60-digit `Decimal.ln()` (`vec_log(5e-324) = -744.4400719213812`).
+  - `vec_cos(x)` & `vec_sin(x)`: 3-part Cody-Waite `π/2` reduction + 2-way Estrin degree-15/16 Taylor + branchless quadrant sign XOR → **`6.70e-16`** / **`6.66e-16`** max abs error over `[-2^19, +2^19]`; `|x| > 2^19` rejected with exact exit code `6`.
 - **Deterministic Exit Codes (tested identically on all 3 binaries):**
   - `0`: Success
   - `1`: Bad CLI arguments (`argc != 3`)
-  - `2`: Input file `open` / `fstat64` / `mmap` error
-  - `3`: Input == output aliasing detected via `(st_dev, st_ino)` on the **opened `out_fd`** (opened with `O_RDWR | O_CREAT`, **NO `O_TRUNC`**) **before** `ftruncate` — completely eliminates TOCTOU races and leaves direct & symlinked inputs 100% intact
+  - `2`: Input file `open` / `fstat64` / private-copy `read` error
+  - `3`: Input == output aliasing detected via `(st_dev, st_ino)` on the **opened `out_fd`** (opened `O_RDWR | O_CREAT`, **NO `O_TRUNC`**) **before** any `ftruncate` — tested on direct, symlink, and hard-link aliases; input stays 100% intact
   - `4`: Invalid header, unknown magic/version/flags, bad bounds, or overflow-checked file size mismatch
-  - `5`: Non-finite input (`NaN`, `+Inf`, `-Inf` rejected via IEEE-754 exponent mask `0x7FF`)
-  - `6`: Domain violation (`tax_rate`, `reserve_build_k`, CET1 thresholds, `phi_macro`, balance-sheet positivity, non-contiguous bank partitions, `obs_time_id`, or singular/non-PD Cholesky matrix)
-  - `7`: Output file `open` / `fstat64` / `ftruncate` / `mmap` or anonymous scratch `mmap` error
+  - `5`: Non-finite IEEE-754 double (`NaN`, `+Inf`, `-Inf` caught via exponent mask `0x7FF`) in **either** input **or** post-compute output (before `ftruncate`/write, leaving any pre-existing output file untouched)
+  - `6`: Domain violation (`tax_rate`, `reserve_build_k`, CET1 thresholds, `phi_macro`, balance-sheet positivity, uint64 wraparound-safe bank partition check, `obs_time_id`, `|x| > 2^19` in `STBM`, or singular/non-PD scaled-pivot Cholesky matrix — pre-existing output file untouched)
+  - `7`: Output file `open` / `fstat64` / `ftruncate` / `write` or anonymous staging/scratch `mmap` error
 
 ---
 
 ## Quick Start & Local Verification
 
 ```bash
-# Run all 6 hardened gates (manifest SHA-256 verify, compile & otool audit,
-# matched C baselines, exhaustive exit-code/aliasing/statsmodels/parity tests,
-# benchmark SHA pinning, and public hygiene audit):
+# Run all 6 hardened gates (exact 16-file manifest SHA-256 verify, compile &
+# operand-aware otool audit, fair C baselines, pytest suite across all 3
+# binaries, benchmark SHA pinning, and zero-exemption public hygiene audit):
 bash scripts/verify.sh
 
-# Re-run interleaved 1,000-MC & 25,000-MC benchmarks and regenerate charts:
+# Re-run 7-rep interleaved 1,000-MC & 25,000-MC benchmarks and regenerate charts:
 .venv/bin/python benchmarks/run_benchmarks.py
 .venv/bin/python scripts/make_charts.py
 
@@ -126,15 +130,14 @@ bash scripts/verify.sh
 
 ---
 
-## Scope, Limitations & Where We Lose
+## Scope, Limitations & Honest Trade-Offs
 
-1. **Independent Public-Data Model vs Confidential Fed FR Y-14 Models:** Federal Reserve supervisory DFAST uses confidential loan-level FR Y-14Q/M schedules segmented across C&I, CRE, credit cards, mortgages, and auto loans, plus a Bank Holding Company (BHC) Global Market Shock (GMS) on trading/counterparty books and explicit common-dividend outflows. By contrast, `stressbank-silicon` estimates a homogeneous-slope commercial-bank subsidiary panel from public FDIC Call Reports with zero GMS trading shock and zero dividend payout. That structural difference explains why our public model projects `$408.5B` (`3.95%` loss rate) and a `-21.3 bps` aggregate CET1 dip vs the Federal Reserve's published 2026 DFAST aggregate of `$624.9B` (`6.9%` loss rate) and `-160 bps` BHC CET1 dip (`12.8% → 11.2%`).
-2. **Nickell Dynamic-Panel Bias:** Estimating a bank fixed-effects AR(1) model (`y_{i,t} = α_i + ρ y_{i,t-1} + X_t' β + ε_{i,t}`) via within-group OLS incurs finite-$T$ Nickell (1981) downward bias of $O(1/T)$ on $\hat{\rho}$. With `T ≈ 76` quarters per bank in our 2006–2025 panel, the bias is small (~`-0.02` on `ρ`), but short-panel subsets (`T < 20`) should use Arellano-Bond GMM or bias-corrected LSDVC rather than raw within-FE.
-3. **YTD-to-Quarterly Conversion & M&A Restatements:** Although our YTD-to-quarterly differencing reconciles `98.683%` of bank-quarters against FDIC's `NTLNLSQ` within `$2k`, mid-year bank mergers and push-down accounting restate YTD cumulative totals without restating prior quarters. We exclude `164` bank-quarters with `> 50%` quarterly asset/loan jumps or extreme rate outliers rather than attempting merger-adjusted pro-forma balance-sheet reconstruction.
-4. **Constant Balance-Sheet & Zero-Dividend Capital Bridge:** The 9-quarter capital bridge holds each bank's loans, total assets, and RWA fixed at 2025 Q4 levels, retains 100% of positive after-tax earnings, and models CECL provisioning through a tractable 4-quarter reserve-build rule (`PROV_q = NCO_q + 4 · max(0, ΔNCO_rate) · LOANS`). It does not model RWA migration, AOCI unrealized securities losses (opt-out vs Category I–II inclusion), or planned capital distributions.
-5. **Where Raw ARM64+NEON Loses to Alternatives:**
-   - **Stage 1 Panel Regression (`0.131 ms` vs `0.069 ms` in NEON-C):** In Stage 1 (7,152 observations), `clang -O3` NEON-C is `1.9×` faster than `dist/stressbank_arm64` because LLVM keeps the symmetric lower triangle of the `6×6` normal matrix in scalar/vector registers across the observation loop, whereas our raw emitter reloads/stores all 6 rows of `G` per observation to stay compact (`16.7 KB`). `dist/stressbank_arm64` wins decisively overall (`1.15×` on 1,000-MC; `1.27×` on 25,000-MC) because its register-pinned, division-free, fully unrolled 9-quarter NEON `.2d` MC engine dominates Stage 3 (`21.72 ms` vs `27.72 ms`).
-   - **Multi-Core Scaling & Portability:** `dist/stressbank_arm64` is single-threaded and macOS Apple Silicon (`arm64` Darwin ABI) only. A multi-threaded C/Rust implementation parallelized across all P-cores scales linearly with core count on `100,000+` MC fans, and [`baselines/c/stressbank_c.c`](baselines/c/stressbank_c.c) (guarded with `#if defined(__aarch64__)`) is far preferable whenever cross-platform Linux/x86-64 portability and compiler sanitizer tooling are required.
+1. **Public-Data Satellite Model vs Confidential Fed DFAST 2026:** The Federal Reserve's supervisory DFAST models use confidential loan-level FR Y-14Q/M schedules segmented by product (credit cards, CRE, C&I, mortgages, auto), a Bank Holding Company (BHC) Global Market Shock (GMS) and largest-counterparty default module on trading books, AOCI/RWA projection rules, and consolidated BHC scope (32 BHCs including non-bank subsidiaries), while specifying **zero common-stock dividends** (per the Federal Reserve's Fall 2026 Aggregation Models Description, p. 47). Our homogeneous-slope commercial-bank Call Report panel omits loan-level product mix, GMS, and AOCI; we do **not** claim to decompose the gap between our `$402.55B` (`3.89%`) public proxy loss and the Fed's `$624.90B` (`6.90%`) supervisory BHC loss.
+2. **Survivorship Bias:** Selecting the top 100 US commercial banks by 2025 Q4 assets excludes institutions that failed, were resolved by the FDIC, or were acquired during `2006–2025` (including 2008–2010 GFC failures and 2023 regional failures), which biases estimated crisis credit-loss sensitivities downward.
+3. **Large-Bank Capital Rises & Perverse PPNR HPI Sign:** Under our homogeneous-slope public satellite model with zero dividends, high-PPNR mega-banks actually *increase* CET1 under Severely Adverse (JPMorgan Chase `15.29% → 17.02%`, Bank of America `12.47% → 14.07%`, Wells Fargo `12.81% → 14.47%`), driving the `0.0 bps` contemporaneous aggregate CET1 drawdown. In addition, the reduced-form `PPNR_rate` coefficient on `hpi_yoy` is negative (`-1.91e-5`, `t = -2.26`), meaning falling house prices mechanically lift predicted PPNR in this specification (likely reflecting 2008–2012 mortgage refinancing/margin dynamics or omitted balance-sheet controls).
+4. **MC AR(1) Persistence Clipping & Model-Dependent Fan:** Historical macro AR(1) persistence parameters `phi_ar1` are clipped to `[0, 0.95]` (`real_gdp_growth` hits the `0.0` floor; `yield_slope` and `hpi_yoy` hit the `0.95` cap). Because aggregate PPNR exceeds provisions across Gaussian baseline perturbations, the aggregate CET1 fan is narrow (`14.23%–14.41%`) and any tail comparison against Severely Adverse is conditional on this Gaussian AR(1) specification.
+5. **Nickell Dynamic-Panel Bias & Constant Balance Sheet:** Within-bank FE OLS on `y_{i,t} = α_i + ρ y_{i,t-1} + X_t' β + ε_{i,t}` incurs finite-$T$ Nickell (1981) downward bias of $O(1/T)$ on $\hat{\rho}$ (`T ≈ 74` quarters here). The capital bridge also holds loans, assets, and RWA fixed at 2025 Q4 levels and models CECL provisioning via a stylized 4-quarter reserve-build rule (`PROV_q = NCO_q + 4 · max(0, ΔNCO_rate) · LOANS`).
+6. **Platform & Single-Core Trade-Offs:** Even against completely unhandicapped `clang -O3 -mcpu=native` NEON-C, `dist/stressbank_arm64` wins both Stage 1 (`0.059 ms` vs `0.060 ms`) and Stage 3 (`18.463 ms` vs `21.252 ms`) for a genuine **`1.15×–1.16×`** single-core speedup in one-third the binary footprint (`16.8 KB` vs `50.7 KB`). However, `dist/stressbank_arm64` is single-threaded and Apple Silicon macOS (`arm64` Darwin ABI) only: multi-core C/Rust engines can parallelize independent MC scenarios across cores on massive fans, and [`baselines/c/stressbank_c.c`](baselines/c/stressbank_c.c) is preferable whenever Linux/x86-64 portability or compiler sanitizers are needed.
 
 ---
 

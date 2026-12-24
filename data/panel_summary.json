@@ -1,7 +1,7 @@
 {
   "n_banks": 94,
   "n_quarters": 79,
-  "n_panel_obs": 7152,
+  "n_panel_obs": 6919,
   "panel_start_quarter": "2006 Q2",
   "panel_end_quarter": "2025 Q4",
   "total_2025q4_assets_bn": 20681.01,
@@ -11,6 +11,49 @@
   "ytd_vs_ntlnlsq_compared": 7668,
   "ytd_vs_ntlnlsq_exact_within_2k": 7567,
   "ytd_vs_ntlnlsq_match_pct": 98.683,
-  "ma_and_outlier_obs_filtered": 164,
-  "missing_flow_obs_filtered": 302
+  "ytd_mismatch_obs_filtered": 197,
+  "ma_and_outlier_obs_filtered": 131,
+  "ma_lag_obs_filtered": 63,
+  "low_loan_share_obs_filtered": 159,
+  "missing_flow_obs_filtered": 302,
+  "external_cross_validation": {
+    "fred_vs_fed_historic": {
+      "UNRATE": {
+        "n_quarters": 80,
+        "corr": 0.999913,
+        "mean_abs_diff_pp": 0.0248,
+        "max_abs_diff_pp": 0.05
+      },
+      "DGS10": {
+        "n_quarters": 80,
+        "corr": 0.996748,
+        "mean_abs_diff_pp": 0.0815,
+        "max_abs_diff_pp": 0.4653
+      },
+      "DGS3MO": {
+        "n_quarters": 80,
+        "corr": 0.999837,
+        "mean_abs_diff_pp": 0.0661,
+        "max_abs_diff_pp": 0.2665
+      },
+      "GDPC1_growth": {
+        "n_quarters": 80,
+        "corr": 0.999413,
+        "mean_abs_diff_pp": 0.0934
+      },
+      "BAMLC0A4CBBB_vs_bbb_spread": {
+        "n_quarters": 9,
+        "corr": 0.939103,
+        "mean_fed_spread_pct": 1.2444,
+        "mean_fred_oas_pct": 1.1325
+      }
+    },
+    "fdic_panel_vs_fed_chgallsa": {
+      "n_quarters": 79,
+      "corr": 0.976127,
+      "mean_panel_ann_nco_pct": 0.8135,
+      "mean_fed_chgallsa_pct": 0.8423,
+      "mean_abs_diff_pp": 0.0961
+    }
+  }
 }

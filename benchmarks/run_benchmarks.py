@@ -4,17 +4,20 @@ Interleaved multi-rep benchmark harness & empirical DFAST 2026 stress-test
 receipt generator for deluair/stressbank-silicon.
 
 Writes all verified measurements (binary SHA-256s, byte sizes, live CNTFRQ_EL0
-per binary, overflow-safe ns conversion, otool instruction/NEON opcode audits,
-STBM transcendental accuracy, Workload A 1,000-MC real-panel timings, Workload B
-25,000-MC 21.15M bank-quarter stress-fan timings, full satellite regression
-estimates with Bank-Clustered & Driscoll-Kraay SEs, DFAST 2026 Baseline vs
-Severely Adverse bank troughs, and published Fed DFAST 2026 comparison) to
-`data/benchmark_results.json`.
+per binary, overflow-safe ns conversion, operand-aware otool instruction/NEON
+FP64 arithmetic audits, STBM subnormal+wide-range transcendental accuracy,
+Workload A 1,000-MC real-panel timings, Workload B 25,000-MC 21.15M bank-quarter
+stress-fan timings across 7 full interleaved rounds for ALL 4 engines, direct
+arm64 vs statsmodels.OLS + independent Lag-4 Driscoll-Kraay SE verification,
+contemporaneous aggregate CET1 paths & troughs alongside RWA-weighted bank
+troughs, real 1,000-MC quarterly credit-loss paths, and published Fed DFAST
+2026 reference figures) to `data/benchmark_results.json`.
 """
 
 from __future__ import annotations
 
 import csv
+import decimal
 import hashlib
 import json
 import platform
@@ -36,6 +39,8 @@ sys.path.insert(0, str(ROOT))
 from python.stressbank_oracle import (
     MAGIC_PROBE,
     VERSION,
+    _run_9q_bridge,
+    generate_mc_macro_paths,
     load_real_dataset,
     read_stbo,
     run_oracle,
@@ -71,13 +76,30 @@ def get_cpu_brand() -> str:
 def inspect_binary_opcodes(binary: Path) -> dict:
     txt = subprocess.check_output(["otool", "-tvj", str(binary)], text=True)
     lines = [line for line in txt.splitlines() if "\t" in line]
-    neon_2d = sum(1 for line in lines if ".2d" in line)
-    neon_16b = sum(1 for line in lines if ".16b" in line)
-    x18_hits = sum(1 for line in lines if re.search(r"\b[xw]18\b", line))
-    udf_hits = sum(1 for line in lines if ".long" in line or "\tudf" in line)
+    fp64_ops = {"fadd", "fsub", "fmul", "fdiv", "fmla", "fmls", "fsqrt", "fmax", "fmin", "frintn", "fcmgt", "faddp"}
+    neon_2d_total = 0
+    neon_2d_fp64_arith = 0
+    neon_16b = 0
+    x18_hits = 0
+    udf_hits = 0
+    for line in lines:
+        parts = line.split("\t")
+        op = parts[2].strip().lower() if len(parts) > 2 else ""
+        base_op = op.split(".")[0]
+        if ".2d" in line:
+            neon_2d_total += 1
+            if base_op in fp64_ops:
+                neon_2d_fp64_arith += 1
+        if ".16b" in line:
+            neon_16b += 1
+        if re.search(r"\b[xw]18\b", line):
+            x18_hits += 1
+        if ".long" in line or op == "udf":
+            udf_hits += 1
     return {
         "total_insns": len(lines),
-        "neon_2d_insns": neon_2d,
+        "neon_2d_fp64_arith_insns": neon_2d_fp64_arith,
+        "neon_2d_insns": neon_2d_total,
         "neon_16b_insns": neon_16b,
         "x18_hits": x18_hits,
         "bad_or_udf_insns": udf_hits,
@@ -96,9 +118,13 @@ def run_binary_once(exe: Path, in_path: Path, out_path: Path) -> tuple[int, int,
 
 
 def audit_stbm_probe(work_dir: Path) -> dict:
-    n = 1001
-    u = np.geomspace(1e-12, 1e12, n, dtype=np.float64)
-    x = np.linspace(-250.0, 250.0, n, dtype=np.float64)
+    special_u = np.array(
+        [5e-324, 1e-320, 2.225073858507201e-308, 2.2250738585072014e-308, 1e-200, 1e200, 1e300],
+        dtype=np.float64,
+    )
+    u = np.concatenate([special_u, np.geomspace(1e-12, 1e12, 993, dtype=np.float64), np.array([5e-324])])
+    n = len(u)  # 1001 (odd -> exercises both paired and odd-tail lanes on 5e-324!)
+    x = np.linspace(-524288.0, 524288.0, n, dtype=np.float64)
     p_in = work_dir / "stbm_audit.in"
     p_out = work_dir / "stbm_audit.out"
     p_in.write_bytes(struct.pack("<IIQ48x", MAGIC_PROBE, VERSION, n) + u.tobytes() + x.tobytes())
@@ -108,10 +134,16 @@ def audit_stbm_probe(work_dir: Path) -> dict:
     log_g = np.frombuffer(raw, dtype="<f8", count=n, offset=64)
     cos_g = np.frombuffer(raw, dtype="<f8", count=n, offset=64 + n * 8)
     sin_g = np.frombuffer(raw, dtype="<f8", count=n, offset=64 + n * 16)
-    log_ref, cos_ref, sin_ref = np.log(u), np.cos(x), np.sin(x)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        log_ref = np.array([float(decimal.Decimal.from_float(float(v)).ln()) for v in u], dtype=np.float64)
+    cos_ref, sin_ref = np.cos(x), np.sin(x)
     return {
         "n_points": n,
+        "u_range": "5e-324 (subnormal) to 1e300",
+        "x_range": "[-524288, +524288] ([-2^19, +2^19])",
         "vec_log_max_rel_err": float(np.max(np.abs(log_g - log_ref) / np.maximum(np.abs(log_ref), 1e-15))),
+        "vec_log_subnormal_5e324": float(log_g[0]),
         "vec_cos_max_abs_err": float(np.max(np.abs(cos_g - cos_ref))),
         "vec_sin_max_abs_err": float(np.max(np.abs(sin_g - sin_ref))),
     }
@@ -170,12 +202,8 @@ def benchmark_workload(
     arm = last_out["stressbank_arm64"]
     simd = last_out["stressbank_c_simd"]
     scal = last_out["stressbank_c"]
-    parity_vs_simd = float(
-        np.max(np.abs(arm["mc_sys_cet1_min"] - simd["mc_sys_cet1_min"]))
-    )
-    parity_vs_scal = float(
-        np.max(np.abs(arm["mc_sys_cet1_min"] - scal["mc_sys_cet1_min"]))
-    )
+    parity_vs_simd = float(np.max(np.abs(arm["mc_sys_cet1_min"] - simd["mc_sys_cet1_min"])))
+    parity_vs_scal = float(np.max(np.abs(arm["mc_sys_cet1_min"] - scal["mc_sys_cet1_min"])))
 
     engines = {}
     for name, ns_list in samples_ns.items():
@@ -218,7 +246,7 @@ def benchmark_workload(
 
 
 def load_published_dfast_2026_summary() -> dict:
-    """Extract aggregate & major BHC published DFAST 2026 figures for transparent comparison."""
+    """Extract aggregate & individual-BHC published DFAST 2026 figures directly from pinned Fed CSV."""
     path = ROOT / "data" / "raw" / "public_results_DFAST_2026.csv"
     rows = []
     with path.open("r", encoding="utf-8-sig", newline="") as f:
@@ -226,10 +254,15 @@ def load_published_dfast_2026_summary() -> dict:
             if "2026" in r["exercise_name"]:
                 rows.append(r)
     agg = next(r for r in rows if "participating" in r["disclosure_legal_name"].lower())
+    bhcs = [r for r in rows if "participating" not in r["disclosure_legal_name"].lower()]
+    mins = sorted([(float(r["common_equity_tier1_min_rat"]), r["disclosure_legal_name"].strip()) for r in bhcs])
+    b45 = sum(1 for v, _ in mins if v < 4.5)
+    b70 = sum(1 for v, _ in mins if v < 7.0)
     return {
         "exercise_name": agg["exercise_name"].strip(),
         "scenario": agg["scenario_name"].strip(),
         "entity_group": agg["disclosure_legal_name"].strip(),
+        "n_bhcs": len(bhcs),
         "cet1_start_pct": float(agg["common_equity_tier1_actual_rat"]),
         "cet1_min_pct": float(agg["common_equity_tier1_min_rat"]),
         "cet1_decline_pp": round(
@@ -238,6 +271,47 @@ def load_published_dfast_2026_summary() -> dict:
         "loan_losses_bn": float(agg["loss_total_loan_amt"]),
         "loan_loss_rate_pct": float(agg["loss_total_loan_rate"]),
         "ppnr_bn": float(agg["revenue_preprovision_net_amt"]),
+        "breach_45_count": b45,
+        "breach_45_share_pct": round(100.0 * b45 / len(bhcs), 3),
+        "breach_70_count": b70,
+        "breach_70_share_pct": round(100.0 * b70 / len(bhcs), 3),
+        "lowest_bhc_name": mins[0][1],
+        "lowest_bhc_cet1_min_pct": mins[0][0],
+    }
+
+
+def compute_real_mc_quarterly_paths(inp, arm_1k: dict) -> dict:
+    """
+    Compute the real 1,000-MC quarterly cumulative system NCO paths ($B, q=0..9)
+    directly from the exact SplitMix64 + Cholesky MC macro paths and arm64
+    satellite estimates so charts & banner use 100% real empirical trajectories.
+    """
+    mc_paths = generate_mc_macro_paths(
+        inp.n_mc, inp.mc_seed, inp.base_macro, inp.phi_macro, inp.chol_macro
+    )
+    q_nco = np.zeros((inp.n_mc, 10), dtype=np.float64)
+    for m in range(inp.n_mc):
+        res_m = _run_9q_bridge(
+            mc_paths[m],
+            arm_1k["nco_theta"], arm_1k["ppnr_theta"],
+            arm_1k["alpha_nco"], arm_1k["alpha_ppnr"],
+            inp.asset, inp.loans, inp.rwa, inp.cet1_0, inp.nco_0, inp.ppnr_0,
+            inp.tax_rate, inp.reserve_build_k, inp.cet1_thresh_min, inp.cet1_thresh_buf,
+        )
+        q_nco[m, 1:] = res_m["sys_cum_nco_path"] / 1e6
+    # Verify Q9 endpoint matches arm_1k["mc_sys_cum_nco"] to machine precision!
+    max_diff = float(np.max(np.abs(q_nco[:, 9] - arm_1k["mc_sys_cum_nco"] / 1e6)))
+    assert max_diff < 1e-9, f"MC quarterly NCO path mismatch: {max_diff}"
+
+    # Deterministic stride-selected real sample trajectories (24 real paths)
+    sample_idx = np.linspace(0, inp.n_mc - 1, 24, dtype=int)
+    return {
+        "p05_bn": [round(float(v), 2) for v in np.quantile(q_nco, 0.05, axis=0)],
+        "p25_bn": [round(float(v), 2) for v in np.quantile(q_nco, 0.25, axis=0)],
+        "p50_bn": [round(float(v), 2) for v in np.quantile(q_nco, 0.50, axis=0)],
+        "p75_bn": [round(float(v), 2) for v in np.quantile(q_nco, 0.75, axis=0)],
+        "p95_bn": [round(float(v), 2) for v in np.quantile(q_nco, 0.95, axis=0)],
+        "sample_paths_bn": [[round(float(v), 2) for v in q_nco[i]] for i in sample_idx],
     }
 
 
@@ -257,41 +331,28 @@ def main() -> int:
         write_stb1(in_25k, inp_25k)
 
         stbm_audit = audit_stbm_probe(td)
-        print("Running Workload A (94 banks, 7,152 panel obs, 1,000 MC scenarios, 7 interleaved rounds)...")
+        print("Running Workload A (94 banks, 1,000 MC scenarios, 7 interleaved rounds across all 4 engines)...")
         wl_a = benchmark_workload(in_1k, inp_1k, reps=7, include_python=True, work_dir=td)
         arm_1k = wl_a.pop("_arm_out")
 
-        print("Running Workload B (94 banks, 25,000 MC scenarios = 21.15M bank-quarters, 7 interleaved rounds)...")
-        wl_b = benchmark_workload(in_25k, inp_25k, reps=7, include_python=False, work_dir=td)
+        print("Running Workload B (94 banks, 25,000 MC scenarios = 21.15M B-Q, 7 interleaved rounds across ALL 4 engines)...")
+        wl_b = benchmark_workload(in_25k, inp_25k, reps=7, include_python=True, work_dir=td)
         wl_b.pop("_arm_out")
 
-        # Single Python timing pass on 25k? Estimate exact via 1-rep measurement if fast (~1.5s)
-        t0 = time.perf_counter_ns()
-        run_oracle(inp_25k)
-        t1 = time.perf_counter_ns()
-        py_25k_ns = t1 - t0
-        wl_b["engines"]["python_numpy"] = {
-            "reps": 1,
-            "median_ns": py_25k_ns,
-            "min_ns": py_25k_ns,
-            "max_ns": py_25k_ns,
-            "median_ms": round(py_25k_ns / 1e6, 3),
-            "m_bank_quarters_per_sec": round((wl_b["total_bank_quarter_projections"] / (py_25k_ns / 1e9)) / 1e6, 3),
-        }
-        wl_b["speedups"]["arm64_vs_python_numpy"] = round(
-            py_25k_ns / wl_b["engines"]["stressbank_arm64"]["median_ns"], 3
-        )
-
-    # Independent statsmodels cross-check on real dataset
+    # Direct statsmodels.OLS + independent Lag-4 DK cross-check against dist/stressbank_arm64!
     ref_1k = run_oracle(inp_1k)
-    sm_chk = verify_panel_with_statsmodels(inp_1k, ref_1k)
-    oracle_max_diff_theta = float(np.max(np.abs(arm_1k["nco_theta"] - ref_1k["nco_theta"])))
+    sm_chk_arm64 = verify_panel_with_statsmodels(inp_1k, arm_1k)
+    oracle_max_diff_theta = float(
+        max(
+            np.max(np.abs(arm_1k["nco_theta"] - ref_1k["nco_theta"])),
+            np.max(np.abs(arm_1k["ppnr_theta"] - ref_1k["ppnr_theta"])),
+        )
+    )
     oracle_max_diff_mc = float(np.max(np.abs(arm_1k["mc_sys_cet1_min"] - ref_1k["mc_sys_cet1_min"])))
 
     panel_summary = json.loads((ROOT / "data" / "panel_summary.json").read_text(encoding="utf-8"))
     reg_names = ["y_lag1", "unemp_rate", "real_gdp_growth", "bbb_spread", "yield_slope", "hpi_yoy"]
 
-    # Build top-8 largest banks + top-8 most-stressed banks tables directly from arm_1k
     def bank_row(i: int) -> dict:
         return {
             "cert": int(snaps[i]["cert"]),
@@ -328,7 +389,14 @@ def main() -> int:
         },
         "mc_sys_9q_nco_bn_samples": [round(float(v), 2) for v in mc_nco_bn],
         "mc_sys_cet1_min_pct_samples": [round(float(v), 4) for v in mc_cet1_pct],
+        "quarterly_cum_nco_bn": compute_real_mc_quarterly_paths(inp_1k, arm_1k),
     }
+
+    start_cet1_pct = float(panel_summary["rwa_weighted_2025q4_cet1_pct"])
+    base_min_pct = float(arm_1k["base_sys_cet1_min"]) * 100.0
+    sev_min_pct = float(arm_1k["sev_sys_cet1_min"]) * 100.0
+    sev_wavg_pct = float(arm_1k["sev_wavg_bank_cet1_min"]) * 100.0
+    base_wavg_pct = float(arm_1k["base_wavg_bank_cet1_min"]) * 100.0
 
     payload = {
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -360,8 +428,8 @@ def main() -> int:
         },
         "accuracy_audit": {
             "stbm_probe": stbm_audit,
-            "statsmodels_ols_cross_check": sm_chk,
-            "arm64_vs_oracle_max_abs_nco_theta": oracle_max_diff_theta,
+            "arm64_vs_statsmodels_ols_and_dk4": sm_chk_arm64,
+            "arm64_vs_oracle_max_abs_theta": oracle_max_diff_theta,
             "arm64_vs_oracle_max_abs_mc_sys_cet1_min": oracle_max_diff_mc,
         },
         "workloads": {
@@ -379,6 +447,9 @@ def main() -> int:
                         "coef": float(arm_1k["nco_theta"][k]),
                         "se_bank": float(arm_1k["nco_se_bank"][k]),
                         "se_dk4": float(arm_1k["nco_se_dk"][k]),
+                        "dk4_to_bank_se_ratio": round(
+                            float(arm_1k["nco_se_dk"][k] / arm_1k["nco_se_bank"][k]), 3
+                        ),
                         "t_bank": round(float(arm_1k["nco_theta"][k] / arm_1k["nco_se_bank"][k]), 2),
                         "t_dk4": round(float(arm_1k["nco_theta"][k] / arm_1k["nco_se_dk"][k]), 2),
                     }
@@ -390,6 +461,9 @@ def main() -> int:
                         "coef": float(arm_1k["ppnr_theta"][k]),
                         "se_bank": float(arm_1k["ppnr_se_bank"][k]),
                         "se_dk4": float(arm_1k["ppnr_se_dk"][k]),
+                        "dk4_to_bank_se_ratio": round(
+                            float(arm_1k["ppnr_se_dk"][k] / arm_1k["ppnr_se_bank"][k]), 3
+                        ),
                         "t_bank": round(float(arm_1k["ppnr_theta"][k] / arm_1k["ppnr_se_bank"][k]), 2),
                         "t_dk4": round(float(arm_1k["ppnr_theta"][k] / arm_1k["ppnr_se_dk"][k]), 2),
                     }
@@ -399,18 +473,38 @@ def main() -> int:
             "dfast_2026_projection": {
                 "tax_rate": inp_1k.tax_rate,
                 "reserve_build_k": inp_1k.reserve_build_k,
-                "starting_sys_cet1_pct": panel_summary["rwa_weighted_2025q4_cet1_pct"],
-                "baseline_sys_cet1_min_pct": round(float(arm_1k["base_sys_cet1_min"]) * 100.0, 4),
+                "starting_sys_cet1_pct": start_cet1_pct,
+                "baseline_sys_cet1_min_pct": round(base_min_pct, 4),
+                "baseline_sys_cet1_end_pct": round(float(arm_1k["base_sys_cet1_end"]) * 100.0, 4),
+                "baseline_wavg_bank_cet1_min_pct": round(base_wavg_pct, 4),
+                "baseline_sys_cet1_path_pct": [
+                    round(start_cet1_pct, 4),
+                    *[round(float(v) * 100.0, 4) for v in arm_1k["base_sys_cet1_path"]],
+                ],
+                "baseline_sys_cum_nco_path_bn": [
+                    0.0,
+                    *[round(float(v) / 1e6, 2) for v in ref_1k["base_sys_cum_nco_path"]],
+                ],
                 "baseline_sys_9q_nco_bn": round(float(arm_1k["base_sys_cum_nco"]) / 1e6, 2),
                 "baseline_sys_9q_nco_rate_pct": round(
                     float(arm_1k["base_sys_cum_nco"] / inp_1k.loans.sum()) * 100.0, 2
                 ),
                 "baseline_sys_9q_ppnr_bn": round(float(arm_1k["base_sys_cum_ppnr"]) / 1e6, 2),
-                "sev_adv_sys_cet1_min_pct": round(float(arm_1k["sev_sys_cet1_min"]) * 100.0, 4),
-                "sev_adv_sys_decline_bps": round(
-                    (panel_summary["rwa_weighted_2025q4_cet1_pct"] - float(arm_1k["sev_sys_cet1_min"]) * 100.0) * 100.0,
-                    1,
+                "sev_adv_sys_cet1_min_pct": round(sev_min_pct, 4),
+                "sev_adv_sys_decline_including_inception_bps": round(
+                    max(0.0, start_cet1_pct - sev_min_pct) * 100.0, 1
                 ),
+                "sev_adv_sys_cet1_end_pct": round(float(arm_1k["sev_sys_cet1_end"]) * 100.0, 4),
+                "sev_adv_wavg_bank_cet1_min_pct": round(sev_wavg_pct, 4),
+                "sev_adv_wavg_bank_decline_bps": round((start_cet1_pct - sev_wavg_pct) * 100.0, 1),
+                "sev_adv_sys_cet1_path_pct": [
+                    round(start_cet1_pct, 4),
+                    *[round(float(v) * 100.0, 4) for v in arm_1k["sev_sys_cet1_path"]],
+                ],
+                "sev_adv_sys_cum_nco_path_bn": [
+                    0.0,
+                    *[round(float(v) / 1e6, 2) for v in ref_1k["sev_sys_cum_nco_path"]],
+                ],
                 "sev_adv_sys_9q_nco_bn": round(float(arm_1k["sev_sys_cum_nco"]) / 1e6, 2),
                 "sev_adv_sys_9q_nco_rate_pct": round(
                     float(arm_1k["sev_sys_cum_nco"] / inp_1k.loans.sum()) * 100.0, 2
@@ -433,14 +527,18 @@ def main() -> int:
 
     OUT_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"\nWrote {OUT_JSON}")
-    print(f"Workload A (1k MC):  arm64={wl_a['engines']['stressbank_arm64']['median_ms']:.3f} ms | "
-          f"neon_c={wl_a['engines']['stressbank_c_simd']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_stressbank_c_simd']}x) | "
-          f"scalar_c={wl_a['engines']['stressbank_c']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_stressbank_c']}x) | "
-          f"python={wl_a['engines']['python_numpy']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_python_numpy']}x)")
-    print(f"Workload B (25k MC): arm64={wl_b['engines']['stressbank_arm64']['median_ms']:.3f} ms | "
-          f"neon_c={wl_b['engines']['stressbank_c_simd']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_stressbank_c_simd']}x) | "
-          f"scalar_c={wl_b['engines']['stressbank_c']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_stressbank_c']}x) | "
-          f"python={wl_b['engines']['python_numpy']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_python_numpy']}x)")
+    print(
+        f"Workload A (1k MC):  arm64={wl_a['engines']['stressbank_arm64']['median_ms']:.3f} ms | "
+        f"neon_c={wl_a['engines']['stressbank_c_simd']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_stressbank_c_simd']}x) | "
+        f"scalar_c={wl_a['engines']['stressbank_c']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_stressbank_c']}x) | "
+        f"python={wl_a['engines']['python_numpy']['median_ms']:.3f} ms ({wl_a['speedups']['arm64_vs_python_numpy']}x)"
+    )
+    print(
+        f"Workload B (25k MC): arm64={wl_b['engines']['stressbank_arm64']['median_ms']:.3f} ms | "
+        f"neon_c={wl_b['engines']['stressbank_c_simd']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_stressbank_c_simd']}x) | "
+        f"scalar_c={wl_b['engines']['stressbank_c']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_stressbank_c']}x) | "
+        f"python={wl_b['engines']['python_numpy']['median_ms']:.3f} ms ({wl_b['speedups']['arm64_vs_python_numpy']}x)"
+    )
     return 0
 
 

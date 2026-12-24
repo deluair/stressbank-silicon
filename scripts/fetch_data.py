@@ -20,15 +20,18 @@ Primary Sources (100% public, zero mock data):
      - UNRATE, GDPC1, DGS10, DGS3MO, BAMLC0A4CBBB
 
 CRITICAL CALL REPORT CONVENTION:
-  FDIC income-statement variables (INTINC, EINTEXP, NONII, NONIX, NTLNLS,
-  ELNATR) are reported as Year-To-Date (YTD) cumulative flows. This script
-  explicitly converts YTD to standalone quarterly flows:
+  FDIC income-statement variables (INTINC, EINTEXP, NONII, NONIX, NTLNLS) are
+  reported as Year-To-Date (YTD) cumulative flows (ELNATR is fetched in raw
+  records for archival provenance only). This script explicitly converts YTD
+  to standalone quarterly flows:
     Q1 = YTD_Q1
     Q2 = YTD_Q2 - YTD_Q1
     Q3 = YTD_Q3 - YTD_Q2
     Q4 = YTD_Q4 - YTD_Q3
-  requiring consecutive same-year prior-quarter observations for Q2-Q4, and
-  cross-checks YTD-differenced NTLNLS against FDIC's quarterly NTLNLSQ field.
+  requiring consecutive same-year prior-quarter observations for Q2-Q4,
+  cross-checks YTD-differenced NTLNLS against FDIC's quarterly NTLNLSQ field,
+  and excludes both YTD-mismatch (> $2k) and >50% balance-sheet M&A jump
+  quarters from entering either current observations or next-quarter lags.
 """
 
 from __future__ import annotations
@@ -38,9 +41,11 @@ import csv
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 import urllib.parse
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -79,6 +84,39 @@ FDIC_FIELDS = (
 )
 
 QUARTER_ENDS = ("0331", "0630", "0930", "1231")
+YTD_FLOW_FIELDS = ("NTLNLS", "INTINC", "EINTEXP", "NONII", "NONIX")
+PREV_REPDTE_SAME_YR = {
+    "0630": "0331",
+    "0930": "0630",
+    "1231": "0930",
+}
+
+EXPECTED_RAW_FILES = {
+    *(f"data/raw/{fname}" for fname in FED_URLS),
+    *(f"data/raw/fred_{sid}.csv" for sid in FRED_SERIES),
+    "data/raw/fdic_top100_panel_2006_2025.json",
+}
+EXPECTED_DERIVED_FILES = {
+    "data/bank_panel.csv",
+    "data/bank_snapshot_2025q4.csv",
+    "data/macro_scenarios_2026.csv",
+    "data/macro_var_params.json",
+    "data/panel_summary.json",
+}
+EXPECTED_ALL_FILES = EXPECTED_RAW_FILES | EXPECTED_DERIVED_FILES
+
+
+def default_raw_sources() -> dict[str, str]:
+    """Canonical executable source URLs for all 11 pinned raw primary files."""
+    sources = {f"data/raw/{fname}": url for fname, url in FED_URLS.items()}
+    for sid in FRED_SERIES:
+        sources[f"data/raw/fred_{sid}.csv"] = (
+            f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd=2000-01-01"
+        )
+    sources["data/raw/fdic_top100_panel_2006_2025.json"] = (
+        f"{FDIC_API_BASE}?filters=REPDTE:20251231&sort_by=ASSET&sort_order=DESC&limit=100"
+    )
+    return sources
 
 
 def sha256_file(path: Path) -> str:
@@ -224,7 +262,7 @@ def download_all() -> dict[str, str]:
         encoding="utf-8",
     )
     sources["data/raw/fdic_top100_panel_2006_2025.json"] = (
-        f"{FDIC_API_BASE}?filters=REPDTE:[20060101 TO 20251231]&top=100_by_2025Q4_ASSET"
+        f"{FDIC_API_BASE}?filters=REPDTE:20251231&sort_by=ASSET&sort_order=DESC&limit=100"
     )
     print(f"Saved {fdic_dst.name}: {len(all_records):,} bank-quarter records")
     return sources
@@ -356,10 +394,206 @@ def build_macro_tables() -> tuple[dict[str, dict[str, float]], list[dict], dict]
     return hist_macro, scen_out, var_params
 
 
+def convert_ytd_to_quarterly(
+    qmap: dict[str, dict],
+) -> tuple[list[dict], dict[str, float | int]]:
+    """
+    Convert one bank's FDIC Call Report YTD cumulative flow records into
+    standalone quarterly records and flag any YTD-vs-NTLNLSQ discrepancies
+    (> $2k) or missing prior-quarter flows.
+    """
+    qlist: list[dict] = []
+    ytd_compared = 0
+    ytd_matches = 0
+    ytd_max_abs_diff = 0.0
+    missing_flow_filtered = 0
+
+    for repdte in sorted(qmap.keys()):
+        rec = qmap[repdte]
+        yr, md = repdte[:4], repdte[4:]
+        if md not in QUARTER_ENDS:
+            continue
+        asset = parse_float(rec.get("ASSET"))
+        loans = parse_float(rec.get("LNLSGR"))
+        if asset is None or loans is None or asset <= 0 or loans <= 0:
+            missing_flow_filtered += 1
+            continue
+
+        if md == "0331":
+            flows = {k: parse_float(rec.get(k)) for k in YTD_FLOW_FIELDS}
+        else:
+            prev_key = yr + PREV_REPDTE_SAME_YR[md]
+            prev_rec = qmap.get(prev_key)
+            if prev_rec is None:
+                missing_flow_filtered += 1
+                continue
+            flows = {}
+            for k in YTD_FLOW_FIELDS:
+                v_cur = parse_float(rec.get(k))
+                v_prev = parse_float(prev_rec.get(k))
+                flows[k] = (v_cur - v_prev) if (v_cur is not None and v_prev is not None) else None
+
+        if any(v is None for v in flows.values()):
+            missing_flow_filtered += 1
+            continue
+
+        ntlnlsq = parse_float(rec.get("NTLNLSQ"))
+        ytd_mismatch = False
+        if ntlnlsq is not None:
+            ytd_compared += 1
+            diff = abs(flows["NTLNLS"] - ntlnlsq)
+            if diff <= 2.0:  # $2k rounding tolerance in Call Report thousands
+                ytd_matches += 1
+            else:
+                ytd_mismatch = True
+            ytd_max_abs_diff = max(ytd_max_abs_diff, diff)
+
+        nco_rate = flows["NTLNLS"] / loans
+        ppnr_q = (flows["INTINC"] - flows["EINTEXP"]) + flows["NONII"] - flows["NONIX"]
+        ppnr_rate = ppnr_q / asset
+
+        qstr = repdte_to_quarter(repdte)
+        qlist.append(
+            {
+                "cert": int(rec["CERT"]),
+                "name": str(rec.get("NAME", "")).strip(),
+                "repdte": repdte,
+                "quarter": qstr,
+                "q_idx": quarter_to_idx(qstr),
+                "asset_k": asset,
+                "loans_k": loans,
+                "rwa_k": parse_float(rec.get("RWAJ")),
+                "cet1_pct": parse_float(rec.get("IDT1CER")),
+                "tier1_k": parse_float(rec.get("RBCT1J")),
+                "nco_q_k": flows["NTLNLS"],
+                "ppnr_q_k": ppnr_q,
+                "nco_rate": nco_rate,
+                "ppnr_rate": ppnr_rate,
+                "ytd_mismatch": ytd_mismatch,
+            }
+        )
+
+    stats = {
+        "ytd_compared": ytd_compared,
+        "ytd_matches": ytd_matches,
+        "ytd_max_abs_diff": ytd_max_abs_diff,
+        "missing_flow_filtered": missing_flow_filtered,
+    }
+    return qlist, stats
+
+
+def cross_validate_external_series(
+    hist_macro: dict[str, dict[str, float]],
+    panel_rows: list[dict],
+) -> dict:
+    """
+    Substantively cross-validate pinned FRED macro series against Fed 2026
+    Historic Domestic macro data and cross-validate our FDIC panel's
+    loan-weighted annualized NCO rate against the Federal Reserve's published
+    Commercial Bank Charge-Off Release (fed_chgallsa.htm).
+    """
+    import numpy as np
+
+    def load_fred_quarterly(path: Path) -> dict[str, float]:
+        by_q: dict[str, list[float]] = defaultdict(list)
+        with path.open("r", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                dt = r["observation_date"].strip()
+                vals = list(r.values())
+                v_str = vals[1].strip() if len(vals) > 1 else ""
+                if not v_str or v_str == ".":
+                    continue
+                yr, mo = int(dt[:4]), int(dt[5:7])
+                q = (mo - 1) // 3 + 1
+                by_q[f"{yr} Q{q}"].append(float(v_str))
+        return {q: sum(vs) / len(vs) for q, vs in by_q.items() if vs}
+
+    fred_checks: dict[str, dict] = {}
+    for sid, hkey in [
+        ("UNRATE", "unemp_rate"),
+        ("DGS10", "t10"),
+        ("DGS3MO", "t3m"),
+    ]:
+        fq = load_fred_quarterly(RAW_DIR / f"fred_{sid}.csv")
+        qs = sorted(q for q in hist_macro if q in fq and 2006 <= int(q[:4]) <= 2025)
+        a = np.array([hist_macro[q][hkey] for q in qs], dtype=np.float64)
+        b = np.array([fq[q] for q in qs], dtype=np.float64)
+        fred_checks[sid] = {
+            "n_quarters": len(qs),
+            "corr": round(float(np.corrcoef(a, b)[0, 1]), 6),
+            "mean_abs_diff_pp": round(float(np.mean(np.abs(a - b))), 4),
+            "max_abs_diff_pp": round(float(np.max(np.abs(a - b))), 4),
+        }
+
+    # GDPC1 annualized quarterly growth vs Fed Real GDP growth
+    gq = load_fred_quarterly(RAW_DIR / "fred_GDPC1.csv")
+    g_keys = sorted(gq.keys(), key=quarter_to_idx)
+    g_growth = {
+        g_keys[i]: 100.0 * ((gq[g_keys[i]] / gq[g_keys[i - 1]]) ** 4 - 1.0)
+        for i in range(1, len(g_keys))
+    }
+    qs = sorted(q for q in hist_macro if q in g_growth and 2006 <= int(q[:4]) <= 2025)
+    a = np.array([hist_macro[q]["real_gdp_growth"] for q in qs], dtype=np.float64)
+    b = np.array([g_growth[q] for q in qs], dtype=np.float64)
+    fred_checks["GDPC1_growth"] = {
+        "n_quarters": len(qs),
+        "corr": round(float(np.corrcoef(a, b)[0, 1]), 6),
+        "mean_abs_diff_pp": round(float(np.mean(np.abs(a - b))), 4),
+    }
+
+    # BAMLC0A4CBBB (ICE BofA BBB OAS) vs Fed BBB-10Y spread over overlapping quarters
+    bq = load_fred_quarterly(RAW_DIR / "fred_BAMLC0A4CBBB.csv")
+    qs = sorted(q for q in hist_macro if q in bq and 2006 <= int(q[:4]) <= 2025)
+    a = np.array([hist_macro[q]["bbb_spread"] for q in qs], dtype=np.float64)
+    b = np.array([bq[q] for q in qs], dtype=np.float64)
+    fred_checks["BAMLC0A4CBBB_vs_bbb_spread"] = {
+        "n_quarters": len(qs),
+        "corr": round(float(np.corrcoef(a, b)[0, 1]), 6),
+        "mean_fed_spread_pct": round(float(np.mean(a)), 4),
+        "mean_fred_oas_pct": round(float(np.mean(b)), 4),
+    }
+
+    # Federal Reserve Charge-Off Release (fed_chgallsa.htm) vs FDIC panel aggregate NCO
+    htm = (RAW_DIR / "fed_chgallsa.htm").read_text(encoding="latin-1")
+    fed_chg: dict[str, float] = {}
+    for yr, qnum, val in re.findall(
+        r"<th[^>]*>(\d{4}):([1-4])</th>.*?headers=\"\s*TOTAL[^\"]*\"[^>]*>\s*([-0-9.]+)",
+        htm,
+        re.DOTALL,
+    ):
+        fed_chg[f"{yr} Q{qnum}"] = float(val)
+
+    panel_num: dict[str, float] = defaultdict(float)
+    panel_den: dict[str, float] = defaultdict(float)
+    for r in panel_rows:
+        q = r["quarter"]
+        loans = float(r["loans_k"])
+        panel_num[q] += float(r["nco_rate"]) * loans
+        panel_den[q] += loans
+
+    qs_chg = sorted(q for q in panel_den if q in fed_chg)
+    panel_ann_nco = np.array([400.0 * panel_num[q] / panel_den[q] for q in qs_chg], dtype=np.float64)
+    fed_ann_nco = np.array([fed_chg[q] for q in qs_chg], dtype=np.float64)
+    fed_chargeoff_check = {
+        "n_quarters": len(qs_chg),
+        "corr": round(float(np.corrcoef(panel_ann_nco, fed_ann_nco)[0, 1]), 6),
+        "mean_panel_ann_nco_pct": round(float(np.mean(panel_ann_nco)), 4),
+        "mean_fed_chgallsa_pct": round(float(np.mean(fed_ann_nco)), 4),
+        "mean_abs_diff_pp": round(float(np.mean(np.abs(panel_ann_nco - fed_ann_nco))), 4),
+    }
+
+    return {
+        "fred_vs_fed_historic": fred_checks,
+        "fdic_panel_vs_fed_chgallsa": fed_chargeoff_check,
+    }
+
+
 def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
     """
     Convert FDIC YTD flows to standalone quarterly flows, cross-validate against
-    NTLNLSQ, filter M&A structural breaks, and emit clean panel + 2025 Q4 snapshot.
+    NTLNLSQ, filter YTD mismatches (> $2k), M&A structural breaks (> 50% q/q
+    in current OR lag quarter), extreme rate outliers, and low-loan (<10%) rows,
+    and emit clean panel + 2025 Q4 snapshot.
     """
     raw_obj = json.loads((RAW_DIR / "fdic_top100_panel_2006_2025.json").read_text(encoding="utf-8"))
     records = raw_obj["records"]
@@ -371,96 +605,42 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
         repdte = str(rec["REPDTE"])
         by_cert.setdefault(cert, {})[repdte] = rec
 
-    # Convert YTD income-statement items to quarterly flows
-    prev_repdte_same_yr = {
-        "0630": "0331",
-        "0930": "0630",
-        "1231": "0930",
-    }
-
     ytd_matches = 0
     ytd_compared = 0
     ytd_max_abs_diff = 0.0
+    ytd_mismatch_filtered = 0
     ma_filtered = 0
+    ma_lag_filtered = 0
+    low_loan_share_filtered = 0
     missing_flow_filtered = 0
 
     quarterly_by_cert: dict[int, list[dict]] = {}
     for cert, qmap in sorted(by_cert.items()):
-        qlist: list[dict] = []
-        for repdte in sorted(qmap.keys()):
-            rec = qmap[repdte]
-            yr, md = repdte[:4], repdte[4:]
-            if md not in QUARTER_ENDS:
-                continue
-            asset = parse_float(rec.get("ASSET"))
-            loans = parse_float(rec.get("LNLSGR"))
-            if asset is None or loans is None or asset <= 0 or loans <= 0:
-                missing_flow_filtered += 1
-                continue
-
-            # Explicit YTD-to-quarterly conversion
-            ytd_fields = ("NTLNLS", "INTINC", "EINTEXP", "NONII", "NONIX")
-            if md == "0331":
-                flows = {k: parse_float(rec.get(k)) for k in ytd_fields}
-            else:
-                prev_key = yr + prev_repdte_same_yr[md]
-                prev_rec = qmap.get(prev_key)
-                if prev_rec is None:
-                    missing_flow_filtered += 1
-                    continue
-                flows = {}
-                for k in ytd_fields:
-                    v_cur = parse_float(rec.get(k))
-                    v_prev = parse_float(prev_rec.get(k))
-                    flows[k] = (v_cur - v_prev) if (v_cur is not None and v_prev is not None) else None
-
-            if any(v is None for v in flows.values()):
-                missing_flow_filtered += 1
-                continue
-
-            # Cross-validate YTD-differenced NTLNLS against FDIC's NTLNLSQ
-            ntlnlsq = parse_float(rec.get("NTLNLSQ"))
-            if ntlnlsq is not None:
-                ytd_compared += 1
-                diff = abs(flows["NTLNLS"] - ntlnlsq)
-                if diff <= 2.0:  # $2k rounding tolerance in Call Report thousands
-                    ytd_matches += 1
-                ytd_max_abs_diff = max(ytd_max_abs_diff, diff)
-
-            # Quarterly rates (decimal per quarter)
-            nco_rate = flows["NTLNLS"] / loans
-            ppnr_q = (flows["INTINC"] - flows["EINTEXP"]) + flows["NONII"] - flows["NONIX"]
-            ppnr_rate = ppnr_q / asset
-
-            qstr = repdte_to_quarter(repdte)
-            qlist.append(
-                {
-                    "cert": cert,
-                    "name": str(rec.get("NAME", "")).strip(),
-                    "repdte": repdte,
-                    "quarter": qstr,
-                    "q_idx": quarter_to_idx(qstr),
-                    "asset_k": asset,
-                    "loans_k": loans,
-                    "rwa_k": parse_float(rec.get("RWAJ")),
-                    "cet1_pct": parse_float(rec.get("IDT1CER")),
-                    "tier1_k": parse_float(rec.get("RBCT1J")),
-                    "nco_q_k": flows["NTLNLS"],
-                    "ppnr_q_k": ppnr_q,
-                    "nco_rate": nco_rate,
-                    "ppnr_rate": ppnr_rate,
-                }
-            )
+        qlist, st = convert_ytd_to_quarterly(qmap)
+        ytd_compared += int(st["ytd_compared"])
+        ytd_matches += int(st["ytd_matches"])
+        ytd_max_abs_diff = max(ytd_max_abs_diff, float(st["ytd_max_abs_diff"]))
+        missing_flow_filtered += int(st["missing_flow_filtered"])
         quarterly_by_cert[cert] = qlist
 
-    # Build lagged panel rows, filter M&A asset jumps (>50% q/q) and extreme outliers
-    # Require banks to have a valid 2025 Q4 balance sheet snapshot (positive RWA, loans, CET1)
-    # AND >= 20 valid panel observations so within-FE alpha_i is well-identified.
+    # Build lagged panel rows, excluding YTD mismatches (> $2k) and M&A jumps
+    # (> 50% q/q) from BOTH current observations and lagged predictors.
     candidate_panel: dict[int, list[dict]] = {}
     snapshots: dict[int, dict] = {}
 
     for cert, qlist in sorted(quarterly_by_cert.items()):
         qlist.sort(key=lambda r: r["q_idx"])
+        # Pre-flag quarters that themselves experienced a >50% balance-sheet jump
+        ma_jump_flags = [False] * len(qlist)
+        for idx in range(1, len(qlist)):
+            cur = qlist[idx]
+            prv = qlist[idx - 1]
+            if cur["q_idx"] == prv["q_idx"] + 1:
+                asset_chg = abs(cur["asset_k"] / prv["asset_k"] - 1.0)
+                loan_chg = abs(cur["loans_k"] / prv["loans_k"] - 1.0)
+                if asset_chg > 0.50 or loan_chg > 0.50:
+                    ma_jump_flags[idx] = True
+
         valid_rows: list[dict] = []
         for idx in range(1, len(qlist)):
             cur = qlist[idx]
@@ -469,11 +649,16 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
                 continue
             if cur["quarter"] not in hist_macro:
                 continue
-            # Filter M&A structural breaks (>50% q/q jump in assets or loans)
-            asset_chg = abs(cur["asset_k"] / prv["asset_k"] - 1.0)
-            loan_chg = abs(cur["loans_k"] / prv["loans_k"] - 1.0)
-            if asset_chg > 0.50 or loan_chg > 0.50:
+            # Exclude YTD-vs-NTLNLSQ discrepancies (> $2k) in current OR lag quarter
+            if cur["ytd_mismatch"] or prv["ytd_mismatch"]:
+                ytd_mismatch_filtered += 1
+                continue
+            # Exclude M&A structural breaks (>50% q/q jump) in current OR lag quarter
+            if ma_jump_flags[idx]:
                 ma_filtered += 1
+                continue
+            if ma_jump_flags[idx - 1]:
+                ma_lag_filtered += 1
                 continue
             # Filter Call Report restatement outliers (quarterly NCO > 10% or < -2%, |PPNR| > 5%)
             if not (-0.02 <= cur["nco_rate"] <= 0.10 and -0.02 <= prv["nco_rate"] <= 0.10):
@@ -482,8 +667,9 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
             if not (-0.05 <= cur["ppnr_rate"] <= 0.05 and -0.05 <= prv["ppnr_rate"] <= 0.05):
                 ma_filtered += 1
                 continue
-            # Require meaningful commercial lending book (loans/assets >= 10%)
-            if cur["loans_k"] / cur["asset_k"] < 0.10:
+            # Require meaningful commercial lending book (loans/assets >= 10%) in current & lag
+            if cur["loans_k"] / cur["asset_k"] < 0.10 or prv["loans_k"] / prv["asset_k"] < 0.10:
+                low_loan_share_filtered += 1
                 continue
 
             m = hist_macro[cur["quarter"]]
@@ -508,17 +694,19 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
             )
 
         # Check 2025 Q4 snapshot eligibility
-        snap_candidates = [r for r in qlist if r["repdte"] == "20251231"]
+        snap_indices = [i for i, r in enumerate(qlist) if r["repdte"] == "20251231"]
         if (
             len(valid_rows) >= 20
-            and snap_candidates
-            and snap_candidates[0]["rwa_k"] is not None
-            and snap_candidates[0]["rwa_k"] > 0
-            and snap_candidates[0]["cet1_pct"] is not None
-            and 4.0 <= snap_candidates[0]["cet1_pct"] <= 40.0
-            and snap_candidates[0]["loans_k"] / snap_candidates[0]["asset_k"] >= 0.10
+            and snap_indices
+            and qlist[snap_indices[0]]["rwa_k"] is not None
+            and qlist[snap_indices[0]]["rwa_k"] > 0
+            and qlist[snap_indices[0]]["cet1_pct"] is not None
+            and 4.0 <= qlist[snap_indices[0]]["cet1_pct"] <= 40.0
+            and qlist[snap_indices[0]]["loans_k"] / qlist[snap_indices[0]]["asset_k"] >= 0.10
         ):
-            snap = snap_candidates[0]
+            snap_idx = snap_indices[0]
+            snap = dict(qlist[snap_idx])
+            snap["ma_jump"] = ma_jump_flags[snap_idx]
             candidate_panel[cert] = valid_rows
             snapshots[cert] = snap
 
@@ -561,10 +749,19 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
                     "loans_k": f"{r['loans_k']:.2f}",
                 }
             )
-        # Use 2025 Q4 NCO/PPNR rate (clamped cleanly if 2025 Q4 had M&A jump, fallback to last valid)
+        # Use 2025 Q4 NCO/PPNR rate unless 2025 Q4 had M&A jump, YTD mismatch, or outlier
         last_valid = rows[-1]
-        nco_0 = max(0.0, snap["nco_rate"]) if -0.02 <= snap["nco_rate"] <= 0.10 else max(0.0, last_valid["nco_rate"])
-        ppnr_0 = snap["ppnr_rate"] if -0.05 <= snap["ppnr_rate"] <= 0.05 else last_valid["ppnr_rate"]
+        clean_snap = not snap["ytd_mismatch"] and not snap["ma_jump"]
+        nco_0 = (
+            max(0.0, snap["nco_rate"])
+            if (clean_snap and -0.02 <= snap["nco_rate"] <= 0.10)
+            else max(0.0, last_valid["nco_rate"])
+        )
+        ppnr_0 = (
+            snap["ppnr_rate"]
+            if (clean_snap and -0.05 <= snap["ppnr_rate"] <= 0.05)
+            else last_valid["ppnr_rate"]
+        )
         cet1_dec = snap["cet1_pct"] / 100.0
         snapshot_rows.append(
             {
@@ -597,6 +794,8 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
         writer.writeheader()
         writer.writerows(snapshot_rows)
 
+    ext_xval = cross_validate_external_series(hist_macro, panel_rows)
+
     summary = {
         "n_banks": len(selected_certs),
         "n_quarters": len(all_quarters),
@@ -614,8 +813,12 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
         "ytd_vs_ntlnlsq_compared": ytd_compared,
         "ytd_vs_ntlnlsq_exact_within_2k": ytd_matches,
         "ytd_vs_ntlnlsq_match_pct": round(100.0 * ytd_matches / max(ytd_compared, 1), 3),
+        "ytd_mismatch_obs_filtered": ytd_mismatch_filtered,
         "ma_and_outlier_obs_filtered": ma_filtered,
+        "ma_lag_obs_filtered": ma_lag_filtered,
+        "low_loan_share_obs_filtered": low_loan_share_filtered,
         "missing_flow_obs_filtered": missing_flow_filtered,
+        "external_cross_validation": ext_xval,
     }
     return summary
 
@@ -684,15 +887,18 @@ def build_derived_and_manifest(sources: dict[str, str]) -> None:
     print(json.dumps(panel_summary, indent=2))
 
 
-def verify_manifest() -> int:
-    """Strict read-only SHA-256 verification. Fails closed on any anomaly."""
-    if not MANIFEST_PATH.exists():
-        print(f"FAIL: missing manifest {MANIFEST_PATH}", file=sys.stderr)
+def verify_manifest(manifest_path: Path = MANIFEST_PATH) -> int:
+    """
+    Strict read-only SHA-256 verification. Fails closed on missing/malformed
+    manifest, incomplete or duplicate file coverage, or any byte/hash mismatch.
+    """
+    if not manifest_path.exists():
+        print(f"FAIL: missing manifest {manifest_path}", file=sys.stderr)
         return 1
     try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"FAIL: malformed manifest {MANIFEST_PATH}: {exc}", file=sys.stderr)
+        print(f"FAIL: malformed manifest {manifest_path}: {exc}", file=sys.stderr)
         return 1
 
     files = manifest.get("files")
@@ -700,6 +906,7 @@ def verify_manifest() -> int:
         print("FAIL: manifest 'files' list is missing or empty", file=sys.stderr)
         return 1
 
+    seen_paths: set[str] = set()
     for entry in files:
         if not isinstance(entry, dict):
             print("FAIL: malformed manifest entry", file=sys.stderr)
@@ -710,6 +917,10 @@ def verify_manifest() -> int:
         if not rel or not exp_sha or not isinstance(exp_bytes, int):
             print(f"FAIL: incomplete manifest entry: {entry}", file=sys.stderr)
             return 1
+        if rel in seen_paths:
+            print(f"FAIL: duplicate manifest entry: {rel}", file=sys.stderr)
+            return 1
+        seen_paths.add(rel)
         p = ROOT / rel
         if not p.is_file():
             print(f"FAIL: missing pinned file {rel}", file=sys.stderr)
@@ -723,19 +934,48 @@ def verify_manifest() -> int:
             print(f"FAIL: SHA-256 mismatch for {rel}: expected {exp_sha}, got {got_sha}", file=sys.stderr)
             return 1
 
-    print(f"PASS: manifest verified ({len(files)} pinned primary + derived files, all SHA-256 match)")
+    if seen_paths != EXPECTED_ALL_FILES:
+        missing = sorted(EXPECTED_ALL_FILES - seen_paths)
+        extra = sorted(seen_paths - EXPECTED_ALL_FILES)
+        print(f"FAIL: manifest coverage mismatch (missing={missing}, extra={extra})", file=sys.stderr)
+        return 1
+
+    # Verify external cross-validation metrics recorded in panel_summary.json
+    ps = json.loads((DATA_DIR / "panel_summary.json").read_text(encoding="utf-8"))
+    xval = ps.get("external_cross_validation", {})
+    fred = xval.get("fred_vs_fed_historic", {})
+    chg = xval.get("fdic_panel_vs_fed_chgallsa", {})
+    if (
+        fred.get("UNRATE", {}).get("corr", 0.0) < 0.999
+        or fred.get("DGS3MO", {}).get("corr", 0.0) < 0.999
+        or fred.get("DGS10", {}).get("corr", 0.0) < 0.99
+        or fred.get("GDPC1_growth", {}).get("corr", 0.0) < 0.99
+        or chg.get("corr", 0.0) < 0.95
+    ):
+        print(f"FAIL: external FRED/Fed Charge-Off cross-validation out of range: {xval}", file=sys.stderr)
+        return 1
+
+    print(
+        f"PASS: manifest verified ({len(files)}/16 exact pinned primary + derived files, "
+        f"all SHA-256 match; FRED UNRATE r={fred['UNRATE']['corr']}, "
+        f"Fed Charge-Off r={chg['corr']})"
+    )
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fetch or verify stressbank-silicon primary data.")
     ap.add_argument("--download", action="store_true", help="Download raw primary data and rebuild derived tables & manifest.")
+    ap.add_argument("--rebuild-derived", action="store_true", help="Deterministically rebuild derived tables & manifest from existing raw files.")
     ap.add_argument("--verify", action="store_true", help="Strict read-only verification against data/manifest.json (default).")
     args = ap.parse_args()
 
     if args.download:
         sources = download_all()
         build_derived_and_manifest(sources)
+        return verify_manifest()
+    if args.rebuild_derived:
+        build_derived_and_manifest(default_raw_sources())
         return verify_manifest()
     return verify_manifest()
 

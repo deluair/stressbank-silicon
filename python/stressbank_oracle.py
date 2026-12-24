@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Independent Python (NumPy + SciPy + statsmodels) Reference Oracle & Binary I/O
+Independent Python (NumPy + statsmodels) Reference Oracle & Binary I/O
 for deluair/stressbank-silicon.
 
 Implements:
@@ -245,7 +245,7 @@ def read_stbo(path: Path) -> dict:
     magic, version, n_banks, n_obs, n_mc = fields[:5]
     if magic != MAGIC_OUT or version != VERSION:
         raise ValueError(f"Unexpected output magic={hex(magic)} version={version}")
-    expected = 128 + 320 + 144 * n_banks + 40 * n_mc
+    expected = 128 + 496 + 144 * n_banks + 40 * n_mc
     if len(raw) != expected:
         raise ValueError(f"Output size mismatch: expected {expected}, got {len(raw)}")
 
@@ -263,8 +263,10 @@ def read_stbo(path: Path) -> dict:
     ppnr_theta = take_f64(6)
     ppnr_se_bank = take_f64(6)
     ppnr_se_dk = take_f64(6)
-    base_sys_summary = take_f64(2)
-    sev_sys_summary = take_f64(2)
+    base_sys_summary = take_f64(4)
+    sev_sys_summary = take_f64(4)
+    base_sys_cet1_path = take_f64(HORIZON_Q)
+    sev_sys_cet1_path = take_f64(HORIZON_Q)
 
     alpha_nco = take_f64(n_banks)
     alpha_ppnr = take_f64(n_banks)
@@ -315,8 +317,14 @@ def read_stbo(path: Path) -> dict:
         "ppnr_se_dk": ppnr_se_dk,
         "base_sys_cum_nco": float(base_sys_summary[0]),
         "base_sys_cum_ppnr": float(base_sys_summary[1]),
+        "base_wavg_bank_cet1_min": float(base_sys_summary[2]),
+        "base_sys_cet1_end": float(base_sys_summary[3]),
         "sev_sys_cum_nco": float(sev_sys_summary[0]),
         "sev_sys_cum_ppnr": float(sev_sys_summary[1]),
+        "sev_wavg_bank_cet1_min": float(sev_sys_summary[2]),
+        "sev_sys_cet1_end": float(sev_sys_summary[3]),
+        "base_sys_cet1_path": base_sys_cet1_path,
+        "sev_sys_cet1_path": sev_sys_cet1_path,
         "alpha_nco": alpha_nco,
         "alpha_ppnr": alpha_ppnr,
         "base_cum_nco": base_cum_nco,
@@ -373,7 +381,17 @@ def _estimate_panel_fe(
 
     G = Z_tilde.T @ Z_tilde
     g = Z_tilde.T @ y_tilde
-    L = np.linalg.cholesky(G)
+    L = np.zeros((P_REG, P_REG), dtype=np.float64)
+    for i in range(P_REG):
+        for j in range(i + 1):
+            s = float(G[i, j] - np.dot(L[i, :j], L[j, :j]))
+            if i == j:
+                piv_tol = max(1e-30, float(G[i, i]) * 1e-12)
+                if not (s > piv_tol):
+                    raise np.linalg.LinAlgError("Singular or non-PD normal matrix")
+                L[i, j] = math.sqrt(s)
+            else:
+                L[i, j] = s / L[j, j]
     w = np.linalg.solve(L, g)
     theta = np.linalg.solve(L.T, w)
     L_inv = np.linalg.solve(L, np.eye(P_REG, dtype=np.float64))
@@ -416,8 +434,12 @@ def _estimate_panel_fe(
     return theta, se_bank, se_dk, alpha, r2_within
 
 
-def verify_panel_with_statsmodels(inp: StressInput, oracle_res: dict) -> dict:
-    """Independent cross-check of within-FE theta and bank-clustered SEs via statsmodels.OLS."""
+def verify_panel_with_statsmodels(inp: StressInput, target_res: dict) -> dict:
+    """
+    Independent cross-check of within-FE theta, bank-clustered SEs (via
+    statsmodels.OLS), and Driscoll-Kraay Lag-L SEs (independent Bartlett
+    time-score sandwich) directly against any result dict (oracle or binary).
+    """
     import statsmodels.api as sm
 
     n_banks = inp.n_banks
@@ -435,9 +457,9 @@ def verify_panel_with_statsmodels(inp: StressInput, oracle_res: dict) -> dict:
         [inp.x0_unemp, inp.x1_gdp, inp.x2_bbb, inp.x3_slope, inp.x4_hpi]
     )
     out = {}
-    for eq, y, y_lag, th_ref, se_ref in [
-        ("nco", inp.y_nco, inp.y_nco_lag, oracle_res["nco_theta"], oracle_res["nco_se_bank"]),
-        ("ppnr", inp.y_ppnr, inp.y_ppnr_lag, oracle_res["ppnr_theta"], oracle_res["ppnr_se_bank"]),
+    for eq, y, y_lag, th_ref, se_ref, dk_ref in [
+        ("nco", inp.y_nco, inp.y_nco_lag, target_res["nco_theta"], target_res["nco_se_bank"], target_res["nco_se_dk"]),
+        ("ppnr", inp.y_ppnr, inp.y_ppnr_lag, target_res["ppnr_theta"], target_res["ppnr_se_bank"], target_res["ppnr_se_dk"]),
     ]:
         X_full = np.column_stack([y_lag, X_macro, dummies])
         fit = sm.OLS(y, X_full).fit(
@@ -448,6 +470,28 @@ def verify_panel_with_statsmodels(inp: StressInput, oracle_res: dict) -> dict:
         sm_se = np.asarray(fit.bse[:6], dtype=np.float64)
         out[f"{eq}_theta_max_abs_diff"] = float(np.max(np.abs(sm_theta - th_ref)))
         out[f"{eq}_se_bank_max_abs_diff"] = float(np.max(np.abs(sm_se - se_ref)))
+
+        # Independent Driscoll-Kraay Lag-L check using statsmodels OLS residuals & FWL projection
+        # Demean X_reg by projecting out bank dummies via OLS residualization
+        X_reg = X_full[:, :6]
+        resid = np.asarray(fit.resid, dtype=np.float64)
+        Z_fwl = X_reg - dummies @ np.linalg.lstsq(dummies, X_reg, rcond=None)[0]
+        XtX_inv = np.linalg.inv(Z_fwl.T @ Z_fwl)
+        H_t = np.zeros((inp.n_quarters, 6), dtype=np.float64)
+        for t in range(inp.n_quarters):
+            mask = inp.obs_time_id == t
+            if np.any(mask):
+                H_t[t] = Z_fwl[mask].T @ resid[mask]
+        S = H_t.T @ H_t
+        for lag in range(1, inp.dk_lag + 1):
+            if lag >= inp.n_quarters:
+                break
+            w = 1.0 - lag / (inp.dk_lag + 1.0)
+            gamma = H_t[lag:].T @ H_t[:-lag]
+            S = S + w * (gamma + gamma.T)
+        V_dk = (n_obs / float(n_obs - n_banks - 6)) * (XtX_inv @ S @ XtX_inv)
+        indep_se_dk = np.sqrt(np.maximum(np.diag(V_dk), 0.0))
+        out[f"{eq}_se_dk_max_abs_diff"] = float(np.max(np.abs(indep_se_dk - dk_ref)))
     return out
 
 
@@ -486,6 +530,8 @@ def _run_9q_bridge(
     cum_ppnr = np.zeros_like(asset)
     inv_rwa = 1.0 / rwa
     one_minus_tax = 1.0 - tax_rate
+    sys_cap_path = np.empty(HORIZON_Q, dtype=np.float64)
+    sys_cum_nco_path = np.empty(HORIZON_Q, dtype=np.float64)
 
     for q in range(HORIZON_Q):
         r_nco_next = np.maximum(0.0, alpha_nco + rho_nco * r_nco + m_nco[q])
@@ -506,13 +552,18 @@ def _run_9q_bridge(
         cum_nco += nco_q
         cum_prov += prov_q
         cum_ppnr += ppnr_q
+        sys_cap_path[q] = float(np.sum(cap))
+        sys_cum_nco_path[q] = float(np.sum(cum_nco))
         r_nco = r_nco_next
         r_ppnr = r_ppnr_next
 
     cet1_end = cap * inv_rwa
     scb_proxy = np.maximum(0.0, cet1_0 - cet1_min)
     total_rwa = float(np.sum(rwa))
-    sys_cet1_min = float(np.sum(cet1_min * rwa) / total_rwa)
+    sys_cet1_path = sys_cap_path / total_rwa
+    sys_cet1_min = float(np.min(sys_cet1_path))
+    sys_cet1_end = float(sys_cet1_path[-1])
+    wavg_bank_cet1_min = float(np.sum(cet1_min * rwa) / total_rwa)
     breach_45 = float(np.mean(cet1_min < thresh_min))
     breach_70 = float(np.mean(cet1_min < thresh_buf))
 
@@ -523,7 +574,11 @@ def _run_9q_bridge(
         "cet1_end": cet1_end,
         "cet1_min": cet1_min,
         "scb_proxy": scb_proxy,
+        "sys_cet1_path": sys_cet1_path,
+        "sys_cum_nco_path": sys_cum_nco_path,
         "sys_cet1_min": sys_cet1_min,
+        "sys_cet1_end": sys_cet1_end,
+        "wavg_bank_cet1_min": wavg_bank_cet1_min,
         "sys_cum_nco": float(np.sum(cum_nco)),
         "sys_cum_ppnr": float(np.sum(cum_ppnr)),
         "breach_45_share": breach_45,
@@ -577,10 +632,8 @@ def generate_mc_macro_paths(
             shock = chol_macro @ z_vec[:5]
             eta = phi_macro * eta + shock
             x_q = base_macro[q] + eta
-            if x_q[0] < MC_UNEMP_FLOOR:
-                x_q[0] = MC_UNEMP_FLOOR
-            if x_q[2] < MC_BBB_FLOOR:
-                x_q[2] = MC_BBB_FLOOR
+            x_q[0] = max(x_q[0], MC_UNEMP_FLOOR)
+            x_q[2] = max(x_q[2], MC_BBB_FLOOR)
             paths[m, q] = x_q
     return paths
 
@@ -666,8 +719,16 @@ def run_oracle(inp: StressInput) -> dict:
         "ppnr_se_dk": ppnr_se_dk,
         "base_sys_cum_nco": base["sys_cum_nco"],
         "base_sys_cum_ppnr": base["sys_cum_ppnr"],
+        "base_wavg_bank_cet1_min": base["wavg_bank_cet1_min"],
+        "base_sys_cet1_end": base["sys_cet1_end"],
         "sev_sys_cum_nco": sev["sys_cum_nco"],
         "sev_sys_cum_ppnr": sev["sys_cum_ppnr"],
+        "sev_wavg_bank_cet1_min": sev["wavg_bank_cet1_min"],
+        "sev_sys_cet1_end": sev["sys_cet1_end"],
+        "base_sys_cet1_path": base["sys_cet1_path"],
+        "sev_sys_cet1_path": sev["sys_cet1_path"],
+        "base_sys_cum_nco_path": base["sys_cum_nco_path"],
+        "sev_sys_cum_nco_path": sev["sys_cum_nco_path"],
         "alpha_nco": alpha_nco,
         "alpha_ppnr": alpha_ppnr,
         "base_cum_nco": base["cum_nco"],

@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-12-24T15:13:14Z",
+  "generated_utc": "2026-12-24T15:24:56Z",
   "description": "Immutable SHA-256 manifest for deluair/stressbank-silicon primary public data (Federal Reserve 2026 Final DFAST Scenarios, FDIC BankFind Call Report quarterly panel 2006Q1-2025Q4, Federal Reserve Charge-Off Release, and FRED).",
   "panel_summary": {
     "n_banks": 94,
     "n_quarters": 79,
-    "n_panel_obs": 7152,
+    "n_panel_obs": 6919,
     "panel_start_quarter": "2006 Q2",
     "panel_end_quarter": "2025 Q4",
     "total_2025q4_assets_bn": 20681.01,
@@ -15,8 +15,51 @@
     "ytd_vs_ntlnlsq_compared": 7668,
     "ytd_vs_ntlnlsq_exact_within_2k": 7567,
     "ytd_vs_ntlnlsq_match_pct": 98.683,
-    "ma_and_outlier_obs_filtered": 164,
-    "missing_flow_obs_filtered": 302
+    "ytd_mismatch_obs_filtered": 197,
+    "ma_and_outlier_obs_filtered": 131,
+    "ma_lag_obs_filtered": 63,
+    "low_loan_share_obs_filtered": 159,
+    "missing_flow_obs_filtered": 302,
+    "external_cross_validation": {
+      "fred_vs_fed_historic": {
+        "UNRATE": {
+          "n_quarters": 80,
+          "corr": 0.999913,
+          "mean_abs_diff_pp": 0.0248,
+          "max_abs_diff_pp": 0.05
+        },
+        "DGS10": {
+          "n_quarters": 80,
+          "corr": 0.996748,
+          "mean_abs_diff_pp": 0.0815,
+          "max_abs_diff_pp": 0.4653
+        },
+        "DGS3MO": {
+          "n_quarters": 80,
+          "corr": 0.999837,
+          "mean_abs_diff_pp": 0.0661,
+          "max_abs_diff_pp": 0.2665
+        },
+        "GDPC1_growth": {
+          "n_quarters": 80,
+          "corr": 0.999413,
+          "mean_abs_diff_pp": 0.0934
+        },
+        "BAMLC0A4CBBB_vs_bbb_spread": {
+          "n_quarters": 9,
+          "corr": 0.939103,
+          "mean_fed_spread_pct": 1.2444,
+          "mean_fred_oas_pct": 1.1325
+        }
+      },
+      "fdic_panel_vs_fed_chgallsa": {
+        "n_quarters": 79,
+        "corr": 0.976127,
+        "mean_panel_ann_nco_pct": 0.8135,
+        "mean_fed_chgallsa_pct": 0.8423,
+        "mean_abs_diff_pp": 0.0961
+      }
+    }
   },
   "files": [
     {
@@ -43,7 +86,7 @@
     {
       "path": "data/raw/fdic_top100_panel_2006_2025.json",
       "kind": "raw_primary",
-      "source_url": "https://api.fdic.gov/banks/financials?filters=REPDTE:[20060101 TO 20251231]&top=100_by_2025Q4_ASSET",
+      "source_url": "https://api.fdic.gov/banks/financials?filters=REPDTE:20251231&sort_by=ASSET&sort_order=DESC&limit=100",
       "bytes": 2487627,
       "sha256": "c85dc85c3d7f5169211b9c44a7b31bcb711a5ccb89a313e441c8ea62853c20ee"
     },
@@ -100,15 +143,15 @@
       "path": "data/bank_panel.csv",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
-      "bytes": 1145354,
-      "sha256": "178a470612f9836a6d8984be7c9595973fbe57c63aa1b3f7ba53327d3b763aff"
+      "bytes": 1107879,
+      "sha256": "4d5bd950799bb5d256d76ba0ed69c8a9536509ef4ad0a10f9f2e80544f3259c0"
     },
     {
       "path": "data/bank_snapshot_2025q4.csv",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
       "bytes": 11846,
-      "sha256": "788c171ed3ad4d43a0eca039afda77c3dbe33e4e19e74956a152fa6b675082fe"
+      "sha256": "600a92e3c10887a834b9dfc5af9e0fdef58869a2ad936374f62162dcf728bd5c"
     },
     {
       "path": "data/macro_scenarios_2026.csv",
@@ -128,8 +171,8 @@
       "path": "data/panel_summary.json",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
-      "bytes": 475,
-      "sha256": "079f73ccce7cf2fc6ec12a3c8872f5330712cd0712e0667abcb2ebc32ded6a9a"
+      "bytes": 1591,
+      "sha256": "c91780339af73166255283b7492ee0e180fff4a300cec70c4974f4624731f5b7"
     }
   ]
 }

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
 Generate publication-grade dark-mode visuals for deluair/stressbank-silicon
-driven 100% from `data/benchmark_results.json` and `data/macro_scenarios_2026.csv`:
+driven 100% from `data/benchmark_results.json` and `data/macro_scenarios_2026.csv`
+(ZERO synthetic, random, or hand-typed curves anywhere):
   1. `assets/stressbank_benchmark.png` (2x2 empirical & systems dashboard)
-  2. `assets/header.jpg` (clean dark-mode typographic hero banner, zero premature badges)
+  2. `assets/header.jpg` (dark-mode hero banner plotting real empirical
+     9-quarter cumulative credit-loss trajectories from benchmark_results.json)
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     arm_meta = bj["binaries"]["stressbank_arm64"]
     emp = bj["empirical_results"]
     proj = emp["dfast_2026_projection"]
+    fed_ref = emp["published_fed_dfast_2026_reference"]
     wl_b = bj["workloads"]["workload_b_stress_fan_25k_mc"]
 
     fig.suptitle(
@@ -61,9 +64,9 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     )
     fig.text(
         0.5, 0.918,
-        f"{cpu} Single-Core  |  {arm_meta['bytes']:,} B Zero-libc Mach-O  |  "
-        f"{arm_meta['opcodes']['neon_2d_insns']:,} NEON .2d Opcodes  |  "
-        f"94 Largest US Commercial Banks ($20.68T Assets) × Official Fed 2026 DFAST Scenarios",
+        f"{cpu} Single-Core  |  {arm_meta['bytes']:,} B Mach-O (0 Imported Symbols)  |  "
+        f"{arm_meta['opcodes']['neon_2d_fp64_arith_insns']:,} NEON .2d FP64 Arith Opcodes  |  "
+        f"{emp['panel_summary']['n_banks']} US Banks (${emp['panel_summary']['total_2025q4_assets_bn']/1e3:.2f}T) × Fed 2026 DFAST Scenarios",
         ha="center", color=MUTED, fontsize=10.2,
     )
 
@@ -77,14 +80,14 @@ def make_benchmark_dashboard(bj: dict) -> Path:
         ax.grid(color=GRID, linestyle="--", linewidth=0.6, alpha=0.65)
         ax.set_axisbelow(True)
 
-    # --- Panel A: 25,000-MC Stress Fan Throughput (21.15M bank-quarter projections) ---
+    # --- Panel A: 25,000-MC Stress Fan Throughput (7 full interleaved rounds for ALL 4 engines) ---
     ax = axes[0, 0]
     eng = wl_b["engines"]
     labels = [
         "stressbank_arm64\n(Raw ARM64+NEON)",
-        "stressbank_c_simd\n(clang -O3 NEON-C)",
-        "stressbank_c\n(clang -O3 Scalar-C)",
-        "python_numpy\n(NumPy/SciPy Oracle)",
+        "stressbank_c_simd\n(Fair NEON-C, -O3)",
+        "stressbank_c\n(Fair Scalar-C, -O3)",
+        "python_numpy\n(NumPy Oracle)",
     ]
     keys = ["stressbank_arm64", "stressbank_c_simd", "stressbank_c", "python_numpy"]
     vals = [eng[k]["m_bank_quarters_per_sec"] for k in keys]
@@ -96,12 +99,13 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     ax.set_yticklabels(labels, color=TEXT, fontsize=9.2)
     ax.invert_yaxis()
     ax.set_xlabel("Throughput (Million Bank-Quarter Projections / sec)", color=MUTED, fontsize=9.5)
+    n_reps = eng["stressbank_arm64"]["reps"]
     ax.set_title(
-        "A. 25,000-Scenario Stress Fan (21.15M Bank-Quarters, Median of 7 Interleaved)",
+        f"A. 25,000-Scenario Stress Fan (21.15M B-Q, Median of {n_reps} Interleaved Rounds)",
         color=TEXT, fontsize=10.8, fontweight="bold", pad=10, loc="left",
     )
     max_v = max(vals)
-    ax.set_xlim(0, max_v * 1.34)
+    ax.set_xlim(0, max_v * 1.38)
     for bar, v, ms, k in zip(bars, vals, ms_vals, keys):
         sp = "" if k == "stressbank_arm64" else f"  ({wl_b['speedups'][f'arm64_vs_{k}']:.2f}× slower)"
         ax.text(
@@ -134,7 +138,7 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     )
     ax.legend(loc="lower right", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=8.1)
 
-    # --- Panel C: Bank-Level Starting vs Severely Adverse Min CET1 ---
+    # --- Panel C: Bank-Level Starting vs Severely Adverse Min CET1 (Strict Top 8 by SCB Proxy) ---
     ax = axes[1, 0]
     top_stress = emp["top_banks_by_stress"][:8]
     b_names = [r["name"].replace(" NATIONAL ASSN", " NA").replace(" BANK NA", " NA")[:22] for r in top_stress]
@@ -146,14 +150,14 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     ax.scatter(c_start, y_b, color=CYAN, s=55, zorder=4, label="2025 Q4 Starting CET1 (%)")
     ax.scatter(c_min, y_b, color=ROSE, s=55, zorder=5, label="2026 Sev. Adv. Min CET1 (%)")
     ax.axvline(4.5, color=ROSE, ls=":", lw=1.3, alpha=0.85, label="4.5% Regulatory Min")
-    ax.axvline(7.0, color=AMBER, ls="--", lw=1.3, alpha=0.85, label="7.0% Min + 2.5% CCB")
+    ax.axvline(7.0, color=AMBER, ls="--", lw=1.3, alpha=0.85, label="4.5% Min + 2.5% CCB = 7.0%")
     ax.set_yticks(y_b)
     ax.set_yticklabels(b_names, color=TEXT, fontsize=8.6)
     ax.invert_yaxis()
-    ax.set_xlim(3.5, max(c_start) + 8.2)
+    ax.set_xlim(3.5, max(c_start) + 8.5)
     ax.set_xlabel("Common Equity Tier 1 (CET1) Ratio (%)", color=MUTED, fontsize=9.5)
     ax.set_title(
-        "C. Most-Stressed Banks: Starting vs 2026 Sev. Adv. Min CET1 (Public Satellite Model)",
+        "C. Top 8 Most-Stressed Banks: Start vs 2026 Sev. Adv. Min CET1 (Public Model)",
         color=TEXT, fontsize=10.8, fontweight="bold", pad=10, loc="left",
     )
     scbs = [r["sev_scb_proxy_pp"] for r in top_stress]
@@ -161,25 +165,28 @@ def make_benchmark_dashboard(bj: dict) -> Path:
         ax.text(cs + 0.35, y_i, f"-{scb:.2f} pp", va="center", color=AMBER, fontsize=8.3, fontweight="bold")
     ax.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=7.8)
 
-    # --- Panel D: 1,000-MC Stress Fan of 9-Quarter System Credit Losses ($B) ---
+    # --- Panel D: 1,000-MC Stress Fan of 9-Quarter System Credit Losses ($B) + Fed 2026 DFAST Benchmark ---
     ax = axes[1, 1]
     mc_nco = np.array(emp["mc_1000_fan"]["mc_sys_9q_nco_bn_samples"], dtype=np.float64)
     q95 = emp["mc_1000_fan"]["sys_9q_nco_bn"]["p95"]
     q50 = emp["mc_1000_fan"]["sys_9q_nco_bn"]["p50"]
     base_nco = proj["baseline_sys_9q_nco_bn"]
     sev_nco = proj["sev_adv_sys_9q_nco_bn"]
+    fed_loss = fed_ref["loan_losses_bn"]
 
     ax.hist(mc_nco, bins=36, color=CYAN, alpha=0.55, edgecolor=BG, linewidth=0.5, label="1,000-MC Macro Fan (94 Banks)")
-    ax.axvline(base_nco, color=EMERALD, lw=2.0, ls="-", label=rf"2026 Baseline: \${base_nco:.1f}B")
-    ax.axvline(q95, color=AMBER, lw=2.0, ls="--", label=rf"MC 95th Pct: \${q95:.1f}B (Med: \${q50:.1f}B)")
-    ax.axvline(sev_nco, color=ROSE, lw=2.3, ls="-", label=rf"2026 Sev. Adv.: \${sev_nco:.1f}B ({proj['sev_adv_loss_surge_ratio']:.2f}× Base)")
-    ax.set_xlabel("9-Quarter Cumulative System Net Charge-Offs ($ Billions, 94 Banks)", color=MUTED, fontsize=9.5)
+    ax.axvline(base_nco, color=EMERALD, lw=2.0, ls="-", label=rf"Public Baseline: \${base_nco:.1f}B")
+    ax.axvline(q95, color=AMBER, lw=2.0, ls="--", label=rf"MC p95: \${q95:.1f}B (Med: \${q50:.1f}B)")
+    ax.axvline(sev_nco, color=ROSE, lw=2.3, ls="-", label=rf"Public Sev. Adv.: \${sev_nco:.1f}B ({proj['sev_adv_loss_surge_ratio']:.2f}× Base)")
+    ax.axvline(fed_loss, color=VIOLET, lw=2.2, ls=":", label=rf"Fed 2026 DFAST (32 BHCs): \${fed_loss:.1f}B")
+    ax.set_xlim(min(mc_nco.min() * 0.9, 60.0), fed_loss * 1.08)
+    ax.set_xlabel("9-Quarter Cumulative Credit Losses ($ Billions)", color=MUTED, fontsize=9.5)
     ax.set_ylabel("Monte Carlo Scenarios (Count)", color=MUTED, fontsize=9.5)
     ax.set_title(
-        "D. 1,000-Scenario Monte Carlo Credit-Loss Distribution vs Fed 2026 DFAST",
+        "D. 1,000-MC Public Credit-Loss Fan vs Published Fed 2026 DFAST Benchmark",
         color=TEXT, fontsize=10.8, fontweight="bold", pad=10, loc="left",
     )
-    ax.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=8.2)
+    ax.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=7.9)
 
     fig.text(
         0.5, 0.015,
@@ -199,8 +206,9 @@ def make_header_banner(bj: dict) -> Path:
 
     arm = bj["binaries"]["stressbank_arm64"]
     wl_b = bj["workloads"]["workload_b_stress_fan_25k_mc"]
-    proj = bj["empirical_results"]["dfast_2026_projection"]
     emp = bj["empirical_results"]
+    proj = emp["dfast_2026_projection"]
+    q_mc = emp["mc_1000_fan"]["quarterly_cum_nco_bn"]
 
     fig = plt.figure(figsize=(14.0, 4.4), dpi=160)
     fig.patch.set_facecolor(BG)
@@ -210,59 +218,67 @@ def make_header_banner(bj: dict) -> Path:
     ax.set_ylim(0, 4.4)
     ax.axis("off")
 
-    # Subtle background architectural grid & macro stress fan wave on right half
+    # Subtle background architectural grid
     for gx in np.linspace(0.5, 13.5, 27):
         ax.plot([gx, gx], [0.15, 4.25], color="#141F2E", lw=0.6, zorder=0)
     for gy in np.linspace(0.4, 4.0, 10):
         ax.plot([0.2, 13.8], [gy, gy], color="#141F2E", lw=0.6, zorder=0)
 
-    # Subtle illustrative MC stress-fan trajectories on right side
-    xs = np.linspace(9.1, 13.5, 9)
-    rng = np.random.default_rng(2026)
-    for _ in range(32):
-        drift = rng.normal(-0.08, 0.14)
-        ys = 3.25 + np.cumsum(np.r_[0.0, rng.normal(drift, 0.10, 8)])
-        ys = np.clip(ys, 1.15, 3.85)
-        ax.plot(xs, ys, color=CYAN, alpha=0.14, lw=1.1, zorder=1)
-    # Highlight Baseline & Severely Adverse curves
-    ax.plot(xs, [3.25, 3.28, 3.30, 3.32, 3.35, 3.38, 3.41, 3.44, 3.48], color=EMERALD, lw=2.2, alpha=0.9, zorder=2)
-    ax.plot(xs, [3.25, 2.95, 2.55, 2.15, 1.85, 1.65, 1.55, 1.62, 1.78], color=ROSE, lw=2.5, alpha=0.95, zorder=3)
-    ax.text(13.5, 3.55, "Baseline", color=EMERALD, fontsize=8.5, ha="right", fontweight="bold")
-    ax.text(13.5, 1.38, "Severely Adverse", color=ROSE, fontsize=8.5, ha="right", fontweight="bold")
-    ax.text(9.1, 3.92, "9-QUARTER CAPITAL BRIDGE & MC STRESS FAN", color=MUTED, fontsize=7.8, fontweight="bold")
+    # 100% REAL empirical 9-quarter cumulative credit-loss trajectories ($B) from benchmark_results.json!
+    # Inset axes on right half (zero random curves, zero hand-typed arrays!)
+    ax_in = fig.add_axes([0.675, 0.37, 0.295, 0.51])
+    ax_in.set_facecolor("#0F1722")
+    for sp in ("top", "right"):
+        ax_in.spines[sp].set_visible(False)
+    for sp in ("bottom", "left"):
+        ax_in.spines[sp].set_color(GRID)
+    ax_in.grid(color=GRID, ls="--", lw=0.5, alpha=0.55)
+    ax_in.tick_params(colors=MUTED, labelsize=7.4)
+
+    qs = np.arange(10)  # Q0 (2025 Q4) .. Q9 (2028 Q1)
+    for sample_path in q_mc["sample_paths_bn"]:
+        ax_in.plot(qs, sample_path, color=CYAN, alpha=0.18, lw=0.9, zorder=1)
+    ax_in.fill_between(qs, q_mc["p05_bn"], q_mc["p95_bn"], color=CYAN, alpha=0.16, zorder=2, label="1,000-MC p05–p95")
+    ax_in.plot(qs, proj["baseline_sys_cum_nco_path_bn"], color=EMERALD, lw=2.0, zorder=3, label=f"Baseline (${proj['baseline_sys_9q_nco_bn']:.0f}B)")
+    ax_in.plot(qs, proj["sev_adv_sys_cum_nco_path_bn"], color=ROSE, lw=2.3, zorder=4, label=f"Sev. Adv. (${proj['sev_adv_sys_9q_nco_bn']:.0f}B)")
+    ax_in.set_xticks([0, 3, 6, 9])
+    ax_in.set_xticklabels(["'25Q4", "'26Q3", "'27Q2", "'28Q1"])
+    ax_in.set_ylabel("Cum. NCO ($B)", color=MUTED, fontsize=7.6)
+    ax_in.set_title("REAL 9Q CUMULATIVE LOSS PATHS (94 BANKS)", color=TEXT, fontsize=8.0, fontweight="bold", pad=6, loc="left")
+    ax_in.legend(loc="upper left", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=6.8)
 
     # Accent vertical bar
-    ax.add_patch(FancyBboxPatch((0.55, 1.65), 0.10, 2.15, boxstyle="round,pad=0.02", fc=CYAN, ec="none"))
+    ax.add_patch(FancyBboxPatch((0.55, 1.68), 0.10, 2.15, boxstyle="round,pad=0.02", fc=CYAN, ec="none"))
 
-    ax.text(0.88, 3.35, "stressbank-silicon", color=TEXT, fontsize=31, fontweight="bold", family="monospace")
+    ax.text(0.88, 3.38, "stressbank-silicon", color=TEXT, fontsize=31, fontweight="bold", family="monospace")
     ax.text(
-        0.88, 2.72,
+        0.88, 2.75,
         "Public-Data Macro Bank Stress-Testing Engine in Raw Apple Silicon ARM64 + NEON",
-        color=CYAN, fontsize=12.6, fontweight="bold",
+        color=CYAN, fontsize=11.0, fontweight="bold",
     )
     ax.text(
         0.88, 2.12,
         "Panel Fixed-Effects Satellite Regressions (Bank-Clustered & Driscoll-Kraay SEs)\n"
-        "Dynamic 9-Quarter Fed DFAST 2026 Capital Bridge  ·  Correlated Monte Carlo Stress Fan",
-        color=MUTED, fontsize=10.2, linespacing=1.45,
+        "Contemporaneous 9Q Fed 2026 DFAST Capital Bridge  ·  Correlated MC Stress Fan",
+        color=MUTED, fontsize=9.8, linespacing=1.45,
     )
 
     # Bottom metric pills (100% from benchmark_results.json — zero premature badges)
     pills = [
-        ("ZERO-LIBC MACH-O", f"{arm['bytes']:,} B", CYAN),
-        ("NEON .2d OPCODES", f"{arm['opcodes']['neon_2d_insns']:,}", EMERALD),
+        ("MACH-O (0 IMPORTS)", f"{arm['bytes']:,} B", CYAN),
+        ("NEON .2d FP64 ARITH", f"{arm['opcodes']['neon_2d_fp64_arith_insns']:,} ops", EMERALD),
         ("25K-MC THROUGHPUT", f"{wl_b['engines']['stressbank_arm64']['m_bank_quarters_per_sec']:.0f} M B-Q/s", AMBER),
-        ("US BANK PANEL", f"{emp['panel_summary']['n_banks']} Banks · $20.7T", VIOLET),
-        ("DFAST 2026 SEV. LOSS", f"${proj['sev_adv_sys_9q_nco_bn']:.1f}B ({proj['sev_adv_loss_surge_ratio']:.2f}×)", ROSE),
+        ("US BANK PANEL", f"{emp['panel_summary']['n_banks']} Banks · ${emp['panel_summary']['total_2025q4_assets_bn']/1e3:.1f}T", VIOLET),
+        ("PUBLIC SEV. LOSS", f"${proj['sev_adv_sys_9q_nco_bn']:.1f}B ({proj['sev_adv_loss_surge_ratio']:.2f}×)", ROSE),
     ]
     px = 0.55
     for title, val, col in pills:
         w = 2.48
         ax.add_patch(
-            FancyBboxPatch((px, 0.38), w, 0.92, boxstyle="round,pad=0.06,rounding_size=0.10", fc=PANEL, ec=GRID, lw=1.0)
+            FancyBboxPatch((px, 0.36), w, 0.90, boxstyle="round,pad=0.06,rounding_size=0.10", fc=PANEL, ec=GRID, lw=1.0)
         )
-        ax.text(px + 0.16, 1.04, title, color=MUTED, fontsize=7.6, fontweight="bold")
-        ax.text(px + 0.16, 0.58, val, color=col, fontsize=12.2, fontweight="bold", family="monospace")
+        ax.text(px + 0.16, 1.00, title, color=MUTED, fontsize=7.5, fontweight="bold")
+        ax.text(px + 0.16, 0.55, val, color=col, fontsize=12.0, fontweight="bold", family="monospace")
         px += w + 0.18
 
     fig.savefig(out_path, dpi=160, facecolor=BG, pil_kwargs={"quality": 94})

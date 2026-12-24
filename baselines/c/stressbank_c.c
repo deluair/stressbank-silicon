@@ -4,10 +4,12 @@
  *          baselines/c/stressbank_c.c -lm -o baselines/c/stressbank_c
  *
  * Implements the EXACT same STB1 -> STBO (+ STBM probe) protocol, validation,
- * TOCTOU-free (st_dev, st_ino) opened-fd aliasing guard BEFORE ftruncate,
- * 0x7FF finiteness guard, deterministic exit codes (0..7), panel FE +
- * Bank-Clustered & Driscoll-Kraay SEs, 9-quarter DFAST capital bridge, and
- * SplitMix64 + Box-Muller + Cholesky MC stress fan as dist/stressbank_arm64.
+ * TOCTOU-free private-copy input read, (st_dev, st_ino) opened-fd aliasing
+ * guard BEFORE deferred ftruncate, input & post-compute 0x7FF finiteness guard,
+ * deterministic exit codes (0..7), precomputed inv_rwa/cap0 inside timer,
+ * scaled Cholesky pivot tolerance, contemporaneous aggregate system CET1 path
+ * & trough, panel FE + Bank-Clustered & Driscoll-Kraay SEs, 9-quarter DFAST
+ * capital bridge, and SplitMix64 + Box-Muller + Cholesky MC stress fan.
  */
 
 #include <errno.h>
@@ -33,6 +35,7 @@
 #define MAX_DK_LAG   12u
 #define MAX_MC       1000000ull
 #define MAX_PROBE    1000000ull
+#define MAX_IN_BYTES (1024ull * 1024ull * 1024ull)
 
 #define N_MACRO      5
 #define P_REG        6
@@ -40,6 +43,7 @@
 
 #define MC_UNEMP_FLOOR 2.0
 #define MC_BBB_FLOOR   0.2
+#define TRIG_MAX_ABS   524288.0  /* 2^19: < 1e-15 3-part Cody-Waite range */
 #define TWO_PI         6.283185307179586476925286766559
 
 typedef struct __attribute__((packed)) {
@@ -120,6 +124,36 @@ static int check_finite_array(const double *arr, uint64_t n) {
     return 1;
 }
 
+static int read_exact_all(int fd, uint8_t *dst, uint64_t nbytes) {
+    uint64_t done = 0;
+    while (done < nbytes) {
+        size_t chunk = (size_t)((nbytes - done) > (1ull << 26) ? (1ull << 26) : (nbytes - done));
+        ssize_t got = read(fd, dst + done, chunk);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (got == 0) return 0;
+        done += (uint64_t)got;
+    }
+    return 1;
+}
+
+static int write_exact_all(int fd, const uint8_t *src, uint64_t nbytes) {
+    uint64_t done = 0;
+    while (done < nbytes) {
+        size_t chunk = (size_t)((nbytes - done) > (1ull << 26) ? (1ull << 26) : (nbytes - done));
+        ssize_t put = write(fd, src + done, chunk);
+        if (put < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (put == 0) return 0;
+        done += (uint64_t)put;
+    }
+    return 1;
+}
+
 static inline uint64_t splitmix64_next(uint64_t *state) {
     uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -131,7 +165,7 @@ static inline double u01_from_u64(uint64_t z) {
     return ((double)(z >> 11) + 0.5) * 1.1102230246251565404236316680908e-16; /* 2^-53 */
 }
 
-/* Cholesky factorization G = L L^T (6x6) + solve + inverse G^-1 */
+/* Cholesky factorization G = L L^T (6x6) with scaled pivot guard + solve + G^-1 */
 static int cholesky_solve_inv6(
     const double G[P_REG * P_REG],
     const double g[P_REG],
@@ -148,7 +182,9 @@ static int cholesky_solve_inv6(
                 s -= L[i * P_REG + k] * L[j * P_REG + k];
             }
             if (i == j) {
-                if (!(s > 1e-30)) {
+                double piv_tol = G[i * P_REG + i] * 1e-12;
+                if (piv_tol < 1e-30) piv_tol = 1e-30;
+                if (!(s > piv_tol)) {
                     return 0; /* Singular / non-PD */
                 }
                 L[i * P_REG + j] = sqrt(s);
@@ -405,6 +441,8 @@ static void run_9q_deterministic(
     const double *asset,
     const double *loans,
     const double *rwa,
+    const double *inv_rwa,
+    const double *cap0,
     const double *cet1_0,
     const double *nco_0,
     const double *ppnr_0,
@@ -412,7 +450,8 @@ static void run_9q_deterministic(
     double reserve_build_k,
     double thresh_min,
     double thresh_buf,
-    double total_rwa,
+    double inv_total_rwa,
+    double inv_nb,
     double *out_cum_nco,
     double *out_cum_prov,
     double *out_cum_ppnr,
@@ -422,6 +461,9 @@ static void run_9q_deterministic(
     double *out_sys_cet1_min,
     double *out_sys_cum_nco,
     double *out_sys_cum_ppnr,
+    double *out_wavg_bank_cet1_min,
+    double *out_sys_cet1_end,
+    double out_sys_cet1_path[HORIZON_Q],
     double *out_b45_share,
     double *out_b70_share
 ) {
@@ -441,6 +483,7 @@ static void run_9q_deterministic(
     double rho_p = ppnr_theta[0];
     double one_minus_tax = 1.0 - tax_rate;
 
+    double sys_cap[HORIZON_Q] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     double sys_min_num = 0.0;
     double sys_nco = 0.0;
     double sys_ppnr = 0.0;
@@ -450,13 +493,13 @@ static void run_9q_deterministic(
         double a_b = asset[b];
         double l_b = loans[b];
         double r_b = rwa[b];
-        double inv_r = 1.0 / r_b;
+        double inv_r = inv_rwa[b];
         double c0 = cet1_0[b];
         double rn = nco_0[b];
         double rp = ppnr_0[b];
         double an = alpha_nco[b];
         double ap = alpha_ppnr[b];
-        double cap = c0 * r_b;
+        double cap = cap0[b];
         double cmin = c0;
         double cn = 0.0, cpv = 0.0, cpp = 0.0;
 
@@ -475,6 +518,7 @@ static void run_9q_deterministic(
             double net_inc = (pretax > 0.0) ? (one_minus_tax * pretax) : pretax;
 
             cap += net_inc;
+            sys_cap[q] += cap;
             double cet1_q = cap * inv_r;
             if (cet1_q < cmin) cmin = cet1_q;
 
@@ -503,11 +547,20 @@ static void run_9q_deterministic(
         if (cmin < thresh_buf) cnt70++;
     }
 
-    *out_sys_cet1_min = sys_min_num / total_rwa;
+    double min_path = sys_cap[0] * inv_total_rwa;
+    for (int q = 0; q < HORIZON_Q; q++) {
+        double ratio = sys_cap[q] * inv_total_rwa;
+        out_sys_cet1_path[q] = ratio;
+        if (ratio < min_path) min_path = ratio;
+    }
+
+    *out_sys_cet1_min = min_path;
     *out_sys_cum_nco = sys_nco;
     *out_sys_cum_ppnr = sys_ppnr;
-    *out_b45_share = (double)cnt45 / (double)n_banks;
-    *out_b70_share = (double)cnt70 / (double)n_banks;
+    *out_wavg_bank_cet1_min = sys_min_num * inv_total_rwa;
+    *out_sys_cet1_end = out_sys_cet1_path[HORIZON_Q - 1];
+    *out_b45_share = (double)cnt45 * inv_nb;
+    *out_b70_share = (double)cnt70 * inv_nb;
 }
 
 static int handle_math_probe(
@@ -529,9 +582,10 @@ static int handle_math_probe(
     if (!check_finite_array(u_in, 2 * n)) return 5;
     for (uint64_t i = 0; i < n; i++) {
         if (!(u_in[i] > 0.0)) return 6;
+        if (fabs(x_in[i]) > TRIG_MAX_ABS) return 6;
     }
 
-    /* TOCTOU-free open without O_TRUNC -> fstat aliasing check BEFORE ftruncate */
+    /* TOCTOU-free open without O_TRUNC -> fstat aliasing check BEFORE any truncate */
     int out_fd = open(out_path, O_RDWR | O_CREAT, 0644);
     if (out_fd < 0) return 7;
     struct stat st_out;
@@ -543,18 +597,15 @@ static int handle_math_probe(
         close(out_fd);
         return 3;
     }
+
     uint64_t out_size = 64ull + n * 24ull; /* log[n], cos[n], sin[n] */
-    if (ftruncate(out_fd, (off_t)out_size) != 0) {
-        close(out_fd);
-        return 7;
-    }
-    uint8_t *out_base = mmap(NULL, (size_t)out_size, PROT_READ | PROT_WRITE, MAP_SHARED, out_fd, 0);
-    if (out_base == MAP_FAILED) {
+    uint8_t *out_buf = mmap(NULL, (size_t)out_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (out_buf == MAP_FAILED) {
         close(out_fd);
         return 7;
     }
 
-    double *log_out = (double *)(out_base + 64);
+    double *log_out = (double *)(out_buf + 64);
     double *cos_out = log_out + n;
     double *sin_out = cos_out + n;
 
@@ -566,18 +617,31 @@ static int handle_math_probe(
     }
     uint64_t t1 = read_timer_ticks();
 
+    /* Post-compute 0x7FF finiteness guard BEFORE touching out_fd */
+    if (!check_finite_array(log_out, 3 * n)) {
+        munmap(out_buf, (size_t)out_size);
+        close(out_fd);
+        return 5;
+    }
+
     uint32_t magic = MAGIC_PROBE;
     uint32_t ver = VERSION;
     uint64_t ticks = t1 - t0;
     uint64_t freq = read_timer_freq();
-    memset(out_base, 0, 64);
-    memcpy(out_base + 0, &magic, 4);
-    memcpy(out_base + 4, &ver, 4);
-    memcpy(out_base + 8, &n, 8);
-    memcpy(out_base + 16, &ticks, 8);
-    memcpy(out_base + 24, &freq, 8);
+    memset(out_buf, 0, 64);
+    memcpy(out_buf + 0, &magic, 4);
+    memcpy(out_buf + 4, &ver, 4);
+    memcpy(out_buf + 8, &n, 8);
+    memcpy(out_buf + 16, &ticks, 8);
+    memcpy(out_buf + 24, &freq, 8);
 
-    munmap(out_base, (size_t)out_size);
+    if (ftruncate(out_fd, (off_t)out_size) != 0 || !write_exact_all(out_fd, out_buf, out_size)) {
+        munmap(out_buf, (size_t)out_size);
+        close(out_fd);
+        return 7;
+    }
+
+    munmap(out_buf, (size_t)out_size);
     close(out_fd);
     return 0;
 }
@@ -597,13 +661,20 @@ int main(int argc, char **argv) {
         close(in_fd);
         return 2;
     }
-    if (st_in.st_size < 64) {
+    if (st_in.st_size < 64 || (uint64_t)st_in.st_size > MAX_IN_BYTES) {
         close(in_fd);
         return 4;
     }
     uint64_t in_size = (uint64_t)st_in.st_size;
-    const uint8_t *in_base = mmap(NULL, (size_t)in_size, PROT_READ, MAP_PRIVATE, in_fd, 0);
+
+    /* Copy entire input into private anonymous memory (true TOCTOU protection) */
+    uint8_t *in_base = mmap(NULL, (size_t)in_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (in_base == MAP_FAILED) {
+        close(in_fd);
+        return 2;
+    }
+    if (!read_exact_all(in_fd, in_base, in_size)) {
+        munmap(in_base, (size_t)in_size);
         close(in_fd);
         return 2;
     }
@@ -612,18 +683,18 @@ int main(int argc, char **argv) {
     memcpy(&magic, in_base + 0, 4);
     memcpy(&version, in_base + 4, 4);
     if (version != VERSION) {
-        munmap((void *)in_base, (size_t)in_size);
+        munmap(in_base, (size_t)in_size);
         close(in_fd);
         return 4;
     }
     if (magic == MAGIC_PROBE) {
         int rc = handle_math_probe(in_base, in_size, &st_in, out_path);
-        munmap((void *)in_base, (size_t)in_size);
+        munmap(in_base, (size_t)in_size);
         close(in_fd);
         return rc;
     }
     if (magic != MAGIC_IN || in_size < sizeof(InHeader)) {
-        munmap((void *)in_base, (size_t)in_size);
+        munmap(in_base, (size_t)in_size);
         close(in_fd);
         return 4;
     }
@@ -685,7 +756,7 @@ int main(int argc, char **argv) {
 
     if (!check_finite_array(y_nco, 9 * hdr.n_obs)) return 5;
 
-    /* Domain checks (exit 6) */
+    /* Domain checks (exit 6), including uint64 wraparound-free partition check */
     if (hdr.tax_rate < 0.0 || hdr.tax_rate > 0.5) return 6;
     if (hdr.reserve_build_k < 0.0 || hdr.reserve_build_k > 12.0) return 6;
     if (!(hdr.cet1_thresh_min > 0.0 && hdr.cet1_thresh_min < 0.5)) return 6;
@@ -702,16 +773,17 @@ int main(int argc, char **argv) {
         if (nco_0[b] < -0.1 || nco_0[b] > 0.5) return 6;
         if (ppnr_0[b] < -0.2 || ppnr_0[b] > 0.2) return 6;
         if (bank_start[b] != cursor || bank_count[b] < 2) return 6;
+        if (bank_count[b] > hdr.n_obs - cursor) return 6;
         cursor += bank_count[b];
-        if (cursor > hdr.n_obs) return 6;
         total_rwa += rwa[b];
     }
     if (cursor != hdr.n_obs) return 6;
+    if (!is_finite_f64_bits(total_rwa) || !(total_rwa > 0.0)) return 5;
     for (uint64_t r = 0; r < hdr.n_obs; r++) {
         if (obs_time_id[r] >= (uint64_t)hdr.n_quarters) return 6;
     }
 
-    /* TOCTOU-free output open WITHOUT O_TRUNC -> fstat(out_fd) BEFORE ftruncate */
+    /* TOCTOU-free output open WITHOUT O_TRUNC -> fstat(out_fd) BEFORE any truncate */
     int out_fd = open(out_path, O_RDWR | O_CREAT, 0644);
     if (out_fd < 0) return 7;
     struct stat st_out;
@@ -724,28 +796,27 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    uint64_t out_size = 128ull + 320ull + 144ull * hdr.n_banks + 40ull * hdr.n_mc;
-    if (ftruncate(out_fd, (off_t)out_size) != 0) {
-        close(out_fd);
-        return 7;
-    }
-    uint8_t *out_base = mmap(NULL, (size_t)out_size, PROT_READ | PROT_WRITE, MAP_SHARED, out_fd, 0);
+    /* Private anonymous output staging + scratch (out_fd untouched until all checks pass) */
+    uint64_t out_size = 128ull + 496ull + 144ull * hdr.n_banks + 40ull * hdr.n_mc;
+    uint8_t *out_base = mmap(NULL, (size_t)out_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (out_base == MAP_FAILED) {
         close(out_fd);
         return 7;
     }
 
-    double *H_time = mmap(
-        NULL, (size_t)hdr.n_quarters * P_REG * sizeof(double),
-        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0
-    );
-    if (H_time == MAP_FAILED) {
+    size_t ht_bytes = (size_t)hdr.n_quarters * P_REG * sizeof(double);
+    size_t scratch_bytes = ht_bytes + (size_t)hdr.n_banks * 2u * sizeof(double);
+    uint8_t *scratch = mmap(NULL, scratch_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (scratch == MAP_FAILED) {
         munmap(out_base, (size_t)out_size);
         close(out_fd);
         return 7;
     }
+    double *H_time  = (double *)scratch;
+    double *inv_rwa = (double *)(scratch + ht_bytes);
+    double *cap0    = inv_rwa + hdr.n_banks;
 
-    /* Map output arrays */
+    /* Map output arrays (128B header + 496B fixed summary + 18*nb + 5*nmc) */
     double *p = (double *)(out_base + 128);
     double *nco_theta    = p; p += 6;
     double *nco_se_bank  = p; p += 6;
@@ -753,8 +824,10 @@ int main(int argc, char **argv) {
     double *ppnr_theta   = p; p += 6;
     double *ppnr_se_bank = p; p += 6;
     double *ppnr_se_dk   = p; p += 6;
-    double *base_sys_sum = p; p += 2;
-    double *sev_sys_sum  = p; p += 2;
+    double *base_sys_sum = p; p += 4; /* cum_nco, cum_ppnr, wavg_bank_min, sys_end */
+    double *sev_sys_sum  = p; p += 4; /* cum_nco, cum_ppnr, wavg_bank_min, sys_end */
+    double *base_sys_path = p; p += HORIZON_Q;
+    double *sev_sys_path  = p; p += HORIZON_Q;
 
     double *alpha_nco     = p; p += hdr.n_banks;
     double *alpha_ppnr    = p; p += hdr.n_banks;
@@ -784,6 +857,14 @@ int main(int argc, char **argv) {
 
     uint64_t t_start = read_timer_ticks();
 
+    /* Identical precompute inside timer: inv_rwa, cap0, inv_total_rwa, inv_nb */
+    double inv_total_rwa = 1.0 / total_rwa;
+    double inv_nb = 1.0 / (double)hdr.n_banks;
+    for (uint64_t b = 0; b < hdr.n_banks; b++) {
+        inv_rwa[b] = 1.0 / rwa[b];
+        cap0[b] = cet1_0[b] * rwa[b];
+    }
+
     /* === STAGE 1: Panel FE Satellite Regressions === */
     double nco_r2 = 0.0, ppnr_r2 = 0.0;
     if (!estimate_panel_fe(
@@ -791,6 +872,9 @@ int main(int argc, char **argv) {
             bank_start, bank_count, obs_time_id,
             y_nco, y_nco_lag, x0_unemp, x1_gdp, x2_bbb, x3_slope, x4_hpi,
             H_time, nco_theta, nco_se_bank, nco_se_dk, alpha_nco, &nco_r2)) {
+        munmap(scratch, scratch_bytes);
+        munmap(out_base, (size_t)out_size);
+        close(out_fd);
         return 6;
     }
     if (!estimate_panel_fe(
@@ -798,6 +882,9 @@ int main(int argc, char **argv) {
             bank_start, bank_count, obs_time_id,
             y_ppnr, y_ppnr_lag, x0_unemp, x1_gdp, x2_bbb, x3_slope, x4_hpi,
             H_time, ppnr_theta, ppnr_se_bank, ppnr_se_dk, alpha_ppnr, &ppnr_r2)) {
+        munmap(scratch, scratch_bytes);
+        munmap(out_base, (size_t)out_size);
+        close(out_fd);
         return 6;
     }
     uint64_t t_s1 = read_timer_ticks();
@@ -807,17 +894,21 @@ int main(int argc, char **argv) {
     double sev_sys_min = 0.0, sev_b45 = 0.0, sev_b70 = 0.0;
     run_9q_deterministic(
         hdr.n_banks, base_macro, nco_theta, ppnr_theta, alpha_nco, alpha_ppnr,
-        asset, loans, rwa, cet1_0, nco_0, ppnr_0,
-        hdr.tax_rate, hdr.reserve_build_k, hdr.cet1_thresh_min, hdr.cet1_thresh_buf, total_rwa,
+        asset, loans, rwa, inv_rwa, cap0, cet1_0, nco_0, ppnr_0,
+        hdr.tax_rate, hdr.reserve_build_k, hdr.cet1_thresh_min, hdr.cet1_thresh_buf,
+        inv_total_rwa, inv_nb,
         base_cum_nco, base_cum_prov, base_cum_ppnr, base_cet1_end, base_cet1_min, base_scb,
-        &base_sys_min, &base_sys_sum[0], &base_sys_sum[1], &base_b45, &base_b70
+        &base_sys_min, &base_sys_sum[0], &base_sys_sum[1], &base_sys_sum[2], &base_sys_sum[3],
+        base_sys_path, &base_b45, &base_b70
     );
     run_9q_deterministic(
         hdr.n_banks, sev_macro, nco_theta, ppnr_theta, alpha_nco, alpha_ppnr,
-        asset, loans, rwa, cet1_0, nco_0, ppnr_0,
-        hdr.tax_rate, hdr.reserve_build_k, hdr.cet1_thresh_min, hdr.cet1_thresh_buf, total_rwa,
+        asset, loans, rwa, inv_rwa, cap0, cet1_0, nco_0, ppnr_0,
+        hdr.tax_rate, hdr.reserve_build_k, hdr.cet1_thresh_min, hdr.cet1_thresh_buf,
+        inv_total_rwa, inv_nb,
         sev_cum_nco, sev_cum_prov, sev_cum_ppnr, sev_cet1_end, sev_cet1_min, sev_scb,
-        &sev_sys_min, &sev_sys_sum[0], &sev_sys_sum[1], &sev_b45, &sev_b70
+        &sev_sys_min, &sev_sys_sum[0], &sev_sys_sum[1], &sev_sys_sum[2], &sev_sys_sum[3],
+        sev_sys_path, &sev_b45, &sev_b70
     );
     uint64_t t_s2 = read_timer_ticks();
 
@@ -833,8 +924,6 @@ int main(int argc, char **argv) {
     double rho_n = nco_theta[0];
     double rho_p = ppnr_theta[0];
     double one_minus_tax = 1.0 - hdr.tax_rate;
-    double inv_total_rwa = 1.0 / total_rwa;
-    double inv_nb = 1.0 / (double)hdr.n_banks;
 
     for (uint64_t m = 0; m < hdr.n_mc; m++) {
         double eta[N_MACRO] = {0.0, 0.0, 0.0, 0.0, 0.0};
@@ -873,7 +962,7 @@ int main(int argc, char **argv) {
             m_ppnr[q] = sp;
         }
 
-        double sys_min_num = 0.0;
+        double sys_cap[HORIZON_Q] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         double sys_nco = 0.0;
         double sys_ppnr = 0.0;
         double cnt45 = 0.0, cnt70 = 0.0;
@@ -881,14 +970,13 @@ int main(int argc, char **argv) {
         for (uint64_t b = 0; b < hdr.n_banks; b++) {
             double a_b = asset[b];
             double l_b = loans[b];
-            double r_b = rwa[b];
-            double inv_r = 1.0 / r_b;
+            double inv_r = inv_rwa[b];
             double c0 = cet1_0[b];
             double rn = nco_0[b];
             double rp = ppnr_0[b];
             double an = alpha_nco[b];
             double ap = alpha_ppnr[b];
-            double cap = c0 * r_b;
+            double cap = cap0[b];
             double cmin = c0;
             double cn = 0.0, cpp = 0.0;
 
@@ -907,6 +995,7 @@ int main(int argc, char **argv) {
                 double net_inc = (pretax > 0.0) ? (one_minus_tax * pretax) : pretax;
 
                 cap += net_inc;
+                sys_cap[q] += cap;
                 double cet1_q = cap * inv_r;
                 if (cet1_q < cmin) cmin = cet1_q;
 
@@ -916,7 +1005,6 @@ int main(int argc, char **argv) {
                 rp = rp_next;
             }
 
-            sys_min_num += cmin * r_b;
             sys_nco += cn;
             sys_ppnr += cpp;
             mc_b_mean[b] += cmin;
@@ -931,7 +1019,11 @@ int main(int argc, char **argv) {
             }
         }
 
-        mc_sys_min[m] = sys_min_num * inv_total_rwa;
+        double min_cap = sys_cap[0];
+        for (int q = 1; q < HORIZON_Q; q++) {
+            if (sys_cap[q] < min_cap) min_cap = sys_cap[q];
+        }
+        mc_sys_min[m] = min_cap * inv_total_rwa;
         mc_sys_nco[m] = sys_nco;
         mc_sys_ppnr[m] = sys_ppnr;
         mc_b45_share[m] = cnt45 * inv_nb;
@@ -946,6 +1038,22 @@ int main(int argc, char **argv) {
     }
 
     uint64_t t_end = read_timer_ticks();
+
+    /* Post-compute 0x7FF NaN/Inf guard across EVERY output scalar & array BEFORE writing */
+    if (!is_finite_f64_bits(nco_r2) ||
+        !is_finite_f64_bits(ppnr_r2) ||
+        !is_finite_f64_bits(base_sys_min) ||
+        !is_finite_f64_bits(sev_sys_min) ||
+        !is_finite_f64_bits(sev_b45) ||
+        !is_finite_f64_bits(sev_b70) ||
+        !check_finite_array((const double *)(out_base + 128), (out_size - 128ull) / 8ull)) {
+        munmap(scratch, scratch_bytes);
+        munmap(out_base, (size_t)out_size);
+        close(out_fd);
+        munmap(in_base, (size_t)in_size);
+        close(in_fd);
+        return 5;
+    }
 
     OutHeader oh;
     memset(&oh, 0, sizeof(oh));
@@ -967,10 +1075,19 @@ int main(int argc, char **argv) {
     oh.sev_breach_70_share = sev_b70;
     memcpy(out_base, &oh, sizeof(oh));
 
-    munmap(H_time, (size_t)hdr.n_quarters * P_REG * sizeof(double));
+    if (ftruncate(out_fd, (off_t)out_size) != 0 || !write_exact_all(out_fd, out_base, out_size)) {
+        munmap(scratch, scratch_bytes);
+        munmap(out_base, (size_t)out_size);
+        close(out_fd);
+        munmap(in_base, (size_t)in_size);
+        close(in_fd);
+        return 7;
+    }
+
+    munmap(scratch, scratch_bytes);
     munmap(out_base, (size_t)out_size);
     close(out_fd);
-    munmap((void *)in_base, (size_t)in_size);
+    munmap(in_base, (size_t)in_size);
     close(in_fd);
     return 0;
 }
