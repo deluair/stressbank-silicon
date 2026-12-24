@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-12-24T14:55:29Z",
+  "generated_utc": "2026-12-24T15:13:14Z",
   "description": "Immutable SHA-256 manifest for deluair/stressbank-silicon primary public data (Federal Reserve 2026 Final DFAST Scenarios, FDIC BankFind Call Report quarterly panel 2006Q1-2025Q4, Federal Reserve Charge-Off Release, and FRED).",
   "panel_summary": {
     "n_banks": 94,
@@ -100,22 +100,22 @@
       "path": "data/bank_panel.csv",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
-      "bytes": 1152507,
-      "sha256": "8cd0069f7f1f1a3f6726b8307160e9f5dda8003fade69394629f2b7ae05563b8"
+      "bytes": 1145354,
+      "sha256": "178a470612f9836a6d8984be7c9595973fbe57c63aa1b3f7ba53327d3b763aff"
     },
     {
       "path": "data/bank_snapshot_2025q4.csv",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
-      "bytes": 11941,
-      "sha256": "85de3ace4eef74ab6bdf96a34aec770edf3e2bd3bbde878f81f552da721c9aba"
+      "bytes": 11846,
+      "sha256": "788c171ed3ad4d43a0eca039afda77c3dbe33e4e19e74956a152fa6b675082fe"
     },
     {
       "path": "data/macro_scenarios_2026.csv",
       "kind": "derived_deterministic",
       "source_url": "derived via scripts/fetch_data.py",
-      "bytes": 1456,
-      "sha256": "25ca1c7ac1fe61477d3991e6acd5f071ad5c1700a9efbb5c1692d2cd48b17244"
+      "bytes": 1437,
+      "sha256": "1bef96c8281ae050faef18ce11139d764c08842bdb0fd5d607649064cc2a18a1"
     },
     {
       "path": "data/macro_var_params.json",

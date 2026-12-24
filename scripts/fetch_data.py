@@ -586,14 +586,14 @@ def build_bank_panel(hist_macro: dict[str, dict[str, float]]) -> dict:
     # Write bank_panel.csv
     panel_csv = DATA_DIR / "bank_panel.csv"
     with panel_csv.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(panel_rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=list(panel_rows[0].keys()), lineterminator="\n")
         writer.writeheader()
         writer.writerows(panel_rows)
 
     # Write bank_snapshot_2025q4.csv
     snap_csv = DATA_DIR / "bank_snapshot_2025q4.csv"
     with snap_csv.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(snapshot_rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=list(snapshot_rows[0].keys()), lineterminator="\n")
         writer.writeheader()
         writer.writerows(snapshot_rows)
 
@@ -625,7 +625,7 @@ def build_derived_and_manifest(sources: dict[str, str]) -> None:
 
     scen_csv = DATA_DIR / "macro_scenarios_2026.csv"
     with scen_csv.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(scen_out[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=list(scen_out[0].keys()), lineterminator="\n")
         writer.writeheader()
         writer.writerows(scen_out)
 
