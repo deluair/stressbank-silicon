@@ -1,0 +1,16 @@
+{
+  "n_banks": 94,
+  "n_quarters": 79,
+  "n_panel_obs": 7152,
+  "panel_start_quarter": "2006 Q2",
+  "panel_end_quarter": "2025 Q4",
+  "total_2025q4_assets_bn": 20681.01,
+  "total_2025q4_loans_bn": 10347.24,
+  "total_2025q4_rwa_bn": 12877.82,
+  "rwa_weighted_2025q4_cet1_pct": 13.8784,
+  "ytd_vs_ntlnlsq_compared": 7668,
+  "ytd_vs_ntlnlsq_exact_within_2k": 7567,
+  "ytd_vs_ntlnlsq_match_pct": 98.683,
+  "ma_and_outlier_obs_filtered": 164,
+  "missing_flow_obs_filtered": 302
+}

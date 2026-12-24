@@ -1,0 +1,26 @@
+[project]
+name = "stressbank-silicon"
+version = "1.0.0"
+description = "Public-Data Macro Bank Stress-Testing Engine (Panel FE Satellite Regressions, Dynamic 9-Quarter DFAST 2026 Projection, Capital Bridge & 1,000-Scenario Monte Carlo Fan) in Raw Apple Silicon ARM64+NEON"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Md Deluair Hossen", email = "deluair@users.noreply.github.com" },
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "statsmodels>=0.14",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

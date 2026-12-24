@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:55:29Z",
+  "description": "Immutable SHA-256 manifest for deluair/stressbank-silicon primary public data (Federal Reserve 2026 Final DFAST Scenarios, FDIC BankFind Call Report quarterly panel 2006Q1-2025Q4, Federal Reserve Charge-Off Release, and FRED).",
+  "panel_summary": {
+    "n_banks": 94,
+    "n_quarters": 79,
+    "n_panel_obs": 7152,
+    "panel_start_quarter": "2006 Q2",
+    "panel_end_quarter": "2025 Q4",
+    "total_2025q4_assets_bn": 20681.01,
+    "total_2025q4_loans_bn": 10347.24,
+    "total_2025q4_rwa_bn": 12877.82,
+    "rwa_weighted_2025q4_cet1_pct": 13.8784,
+    "ytd_vs_ntlnlsq_compared": 7668,
+    "ytd_vs_ntlnlsq_exact_within_2k": 7567,
+    "ytd_vs_ntlnlsq_match_pct": 98.683,
+    "ma_and_outlier_obs_filtered": 164,
+    "missing_flow_obs_filtered": 302
+  },
+  "files": [
+    {
+      "path": "data/raw/2026_Final_Historic_Domestic.csv",
+      "kind": "raw_primary",
+      "source_url": "https://www.federalreserve.gov/supervisionreg/files/2026_Final_Historic_Domestic.csv",
+      "bytes": 16936,
+      "sha256": "6d08aadcf82d65dcf36b856792040b82ceceef79a46ff0239afd41e0c4e7f653"
+    },
+    {
+      "path": "data/raw/2026_Final_Supervisory_Baseline_Domestic.csv",
+      "kind": "raw_primary",
+      "source_url": "https://www.federalreserve.gov/supervisionreg/files/2026_Final_Supervisory_Baseline_Domestic.csv",
+      "bytes": 1692,
+      "sha256": "76e236695be2c8372890078acf8c01273ba5198a19afb5037045a963737c1bcc"
+    },
+    {
+      "path": "data/raw/2026_Final_Supervisory_Severely_Adverse_Domestic.csv",
+      "kind": "raw_primary",
+      "source_url": "https://www.federalreserve.gov/supervisionreg/files/2026_Final_Supervisory_Severely_Adverse_Domestic.csv",
+      "bytes": 1824,
+      "sha256": "45c2859ae7246c071b69df8623854751f0629b04393957e14fe28bc33c04ebbb"
+    },
+    {
+      "path": "data/raw/fdic_top100_panel_2006_2025.json",
+      "kind": "raw_primary",
+      "source_url": "https://api.fdic.gov/banks/financials?filters=REPDTE:[20060101 TO 20251231]&top=100_by_2025Q4_ASSET",
+      "bytes": 2487627,
+      "sha256": "c85dc85c3d7f5169211b9c44a7b31bcb711a5ccb89a313e441c8ea62853c20ee"
+    },
+    {
+      "path": "data/raw/fed_chgallsa.htm",
+      "kind": "raw_primary",
+      "source_url": "https://www.federalreserve.gov/releases/chargeoff/chgallsa.htm",
+      "bytes": 131954,
+      "sha256": "b122d77438b67901fce4dcfcf7c090e2e755d4b578fe98ec254bf2056093ddee"
+    },
+    {
+      "path": "data/raw/fred_BAMLC0A4CBBB.csv",
+      "kind": "raw_primary",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLC0A4CBBB&cosd=2000-01-01",
+      "bytes": 12674,
+      "sha256": "4777e3f0d7834156302f04687ca686364befe57454678e6de1c7bf5f6b84fe4f"
+    },
+    {
+      "path": "data/raw/fred_DGS10.csv",
+      "kind": "raw_primary",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd=2000-01-01",
+      "bytes": 111451,
+      "sha256": "a0dd8c7f69f591bb25910787819bb215658ee756880aa59d43a1d97f38e68073"
+    },
+    {
+      "path": "data/raw/fred_DGS3MO.csv",
+      "kind": "raw_primary",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO&cosd=2000-01-01",
+      "bytes": 111452,
+      "sha256": "708e01b82e2dea19937992acc8a972065d8e8dcfa38ca1ded041b2212e5264d0"
+    },
+    {
+      "path": "data/raw/fred_GDPC1.csv",
+      "kind": "raw_primary",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1&cosd=2000-01-01",
+      "bytes": 2270,
+      "sha256": "30adf7362d27fcf160f6d08873baf5ea5c5a0f6eb2e57548d2fd859cbf54eb4a"
+    },
+    {
+      "path": "data/raw/fred_UNRATE.csv",
+      "kind": "raw_primary",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=UNRATE&cosd=2000-01-01",
+      "bytes": 4871,
+      "sha256": "b063562b80f0517efede3e349c47b57e1d2cfdfc513f4ffe50a9eb0d956c10c6"
+    },
+    {
+      "path": "data/raw/public_results_DFAST_2026.csv",
+      "kind": "raw_primary",
+      "source_url": "https://www.federalreserve.gov/supervisionreg/files/public_results_DFAST_2026.csv",
+      "bytes": 189591,
+      "sha256": "320f742b7ac6098af612bd0c3bbb42815663eea9a05c46c8190f86f57569059d"
+    },
+    {
+      "path": "data/bank_panel.csv",
+      "kind": "derived_deterministic",
+      "source_url": "derived via scripts/fetch_data.py",
+      "bytes": 1152507,
+      "sha256": "8cd0069f7f1f1a3f6726b8307160e9f5dda8003fade69394629f2b7ae05563b8"
+    },
+    {
+      "path": "data/bank_snapshot_2025q4.csv",
+      "kind": "derived_deterministic",
+      "source_url": "derived via scripts/fetch_data.py",
+      "bytes": 11941,
+      "sha256": "85de3ace4eef74ab6bdf96a34aec770edf3e2bd3bbde878f81f552da721c9aba"
+    },
+    {
+      "path": "data/macro_scenarios_2026.csv",
+      "kind": "derived_deterministic",
+      "source_url": "derived via scripts/fetch_data.py",
+      "bytes": 1456,
+      "sha256": "25ca1c7ac1fe61477d3991e6acd5f071ad5c1700a9efbb5c1692d2cd48b17244"
+    },
+    {
+      "path": "data/macro_var_params.json",
+      "kind": "derived_deterministic",
+      "source_url": "derived via scripts/fetch_data.py",
+      "bytes": 773,
+      "sha256": "906a6a43c9ef8a234c4f494eea1288ca8780dbb452b34679a2943ed03b87750f"
+    },
+    {
+      "path": "data/panel_summary.json",
+      "kind": "derived_deterministic",
+      "source_url": "derived via scripts/fetch_data.py",
+      "bytes": 475,
+      "sha256": "079f73ccce7cf2fc6ec12a3c8872f5330712cd0712e0667abcb2ebc32ded6a9a"
+    }
+  ]
+}
