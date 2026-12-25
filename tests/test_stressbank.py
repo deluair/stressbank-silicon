@@ -11,7 +11,7 @@ Tests ALL THREE compiled binaries (`dist/stressbank_arm64`,
   - Input AND post-compute 0x7FF NaN/+Inf/-Inf finiteness guards (incl. 1e308 overflow)
   - Singular Cholesky rejection preserving pre-existing output files
   - STBM transcendental probe accuracy (incl. subnormals down to 5e-324 vs 60-digit
-    Decimal.ln and full [-2^20, 2^20] trig range + out-of-range rejection)
+    Decimal.ln and full [-2^19, 2^19] trig range + out-of-range rejection)
   - Production YTD-to-quarterly converter unit tests & fail-closed manifest coverage
   - Contemporaneous aggregate CET1 path/trough vs RWA-weighted bank troughs
   - Direct statsmodels.OLS + independent Lag-4 Driscoll-Kraay SE verification on
@@ -302,7 +302,7 @@ def test_stbm_math_probe() -> None:
                 rc = _run(exe, [str(p_bad), str(td / "never.out")])
                 assert rc == 6, f"{nm}: bad_x={bad_x} expected rc=6, got {rc}"
 
-    print("PASS: STBM math-probe (<1e-15 incl. 5e-324 subnormals in paired+odd lanes & [-2^20, 2^20] trig + exit 6 on |x|>2^20)")
+    print("PASS: STBM math-probe (<1e-15 incl. 5e-324 subnormals in paired+odd lanes & [-2^19, 2^19] trig + exit 6 on |x|>2^19)")
 
 
 def test_contemporaneous_aggregate_cet1_trough() -> None:

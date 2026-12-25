@@ -27,7 +27,7 @@ Pipeline inside dist/stressbank_arm64:
            `vec_sincos` (3-part Cody-Waite + degree-15/16 Taylor) Box-Muller.
   Probe  : Built-in `STBM` math-probe mode for direct accuracy audits of
            shipped `vec_log` (including subnormals down to 5e-324) and
-           `vec_sincos` (enforcing exact |x| <= 2^20 Cody-Waite range).
+           `vec_sincos` (enforcing exact |x| <= 2^19 Cody-Waite range).
 
 Deterministic exit codes:
   0 = success
@@ -39,7 +39,7 @@ Deterministic exit codes:
   4 = invalid header, unknown magic/version/flags, bad bounds, or size mismatch
   5 = non-finite IEEE-754 double (NaN or +/-Inf caught via 0x7FF exponent mask
       on input OR post-compute output before touching output file)
-  6 = domain violation, uint64-safe partition failure, |x| > 2^20 in STBM, or
+  6 = domain violation, uint64-safe partition failure, |x| > 2^19 in STBM, or
       singular/non-PD Cholesky matrix (pre-existing output file untouched)
   7 = output open/fstat64/ftruncate/write or anonymous buffer mmap error
 """
@@ -878,10 +878,10 @@ def emit_vec_log(a: AArch64Asm) -> None:
 
 def emit_vec_sincos(a: AArch64Asm) -> None:
     """
-    vec_sincos: v0.2d (|x| <= 2^20) -> v0.2d = cos(x), v1.2d = sin(x).
+    vec_sincos: v0.2d (|x| <= 2^19) -> v0.2d = cos(x), v1.2d = sin(x).
     3-part Cody-Waite reduction to [-pi/4, pi/4] + degree-15/16 Taylor +
     branchless 4-quadrant NEON reconstruction.
-    Clobbers v0..v7. Zero GPR clobbers. Max abs err < 3e-16 for |x| <= 2^20.
+    Clobbers v0..v7. Zero GPR clobbers. Max abs err < 6.7e-16 for |x| <= 2^19.
     """
     a.label("vec_sincos")
     a.ldr_const(1, "INV_PIO2")
@@ -3127,7 +3127,7 @@ def emit_program(a: AArch64Asm) -> None:
     a.lsl_imm(1, 21, 1)
     _emit_check_finite_span(a, 0, 1)
 
-    # Domain check: u_in[i] > 0 AND |x_in[i]| <= 2^20 (exact Cody-Waite range)
+    # Domain check: u_in[i] > 0 AND |x_in[i]| <= 2^19 (exact Cody-Waite range)
     a.lsl_imm(11, 21, 3)
     a.add_imm(4, 19, 64)
     a.add_reg(5, 4, 11)

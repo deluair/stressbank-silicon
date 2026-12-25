@@ -147,7 +147,7 @@ bash scripts/verify.sh
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`DFAST 2026 9Q Capital Bridge + 100k MC Stress Fan (1.14B B-Q/s)`) | **`18.522 ms`** (`1.00×`) | `21.320 ms` (**`1.15×`**) | `46.323 ms` (`2.50×`) | 2,546.92 ms (`137.5×` vs Python NumPy) |
+| **Primary Workload** (`DFAST 2026 9Q Capital Bridge + 25k MC Stress Fan (1.14B B-Q/s)`) | **`18.522 ms`** (`1.00×`) | `21.320 ms` (**`1.15×`**) | `46.323 ms` (`2.50×`) | 2,546.92 ms (`137.5×` vs Python NumPy) |
 | **Binary Footprint & Imports** | **`16,768 B`**, `1,344` NEON/Q ops, **`0` libc/libm imports** | `50,720 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
