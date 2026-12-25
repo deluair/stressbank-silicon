@@ -117,7 +117,7 @@ echo "PASS: baselines/c/stressbank_c and baselines/c/stressbank_c_simd compiled 
 echo "=== [Gate 4/6] Exhaustive Hardened Test Suite (pytest, all 3 binaries) ==="
 "$PY" -m pytest -v tests/test_stressbank.py
 
-echo "=== [Gate 5/6] Benchmark SHA-256 Pinning & Chart Asset Existence ==="
+echo "=== [Gate 5/6] Benchmark SHA-256 Pinning, Fair-C Parity & Chart Asset Existence ==="
 "$PY" -c '
 import hashlib, json
 from pathlib import Path
@@ -128,11 +128,22 @@ actual_sha = hashlib.sha256((root / "dist" / "stressbank_arm64").read_bytes()).h
 bench_sha = bj["binaries"]["stressbank_arm64"]["sha256"]
 if actual_sha != bench_sha:
     raise SystemExit(f"FAIL: benchmark_results.json SHA {bench_sha[:12]} != dist/stressbank_arm64 SHA {actual_sha[:12]}")
+wl_b = bj["workloads"]["workload_b_stress_fan_25k_mc"]
+p_abs = float(wl_b["parity_max_abs_mc_sys_cet1_vs_neon_c"])
+if p_abs >= 1e-12:
+    raise SystemExit(f"FAIL: benchmark_results.json Fair-C parity too large ({p_abs:.3e})")
 for asset in ("assets/stressbank_benchmark.png", "assets/header.jpg"):
     p = root / asset
     if not p.is_file() or p.stat().st_size < 10_000:
         raise SystemExit(f"FAIL: missing or invalid asset {asset}")
-print(f"PASS: benchmark SHA pinned ({actual_sha[:16]}...) and chart assets present")
+arm_ms = wl_b["engines"]["stressbank_arm64"]["median_ms"]
+c_ms = wl_b["engines"]["stressbank_c_simd"]["median_ms"]
+ratio = wl_b["speedups"]["arm64_vs_stressbank_c_simd"]
+print(
+    f"PASS: benchmark SHA pinned ({actual_sha[:16]}...), "
+    f"Fair-C 25k-MC receipt verified (arm64={arm_ms:.3f} ms, fair_c={c_ms:.3f} ms, "
+    f"ratio={ratio:.3f}x, parity={p_abs:.1e}), and chart assets present"
+)
 '
 
 echo "=== [Gate 6/6] Repo Policy & Public Hygiene Audit (Zero Self-Exemption) ==="

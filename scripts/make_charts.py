@@ -107,7 +107,11 @@ def make_benchmark_dashboard(bj: dict) -> Path:
     max_v = max(vals)
     ax.set_xlim(0, max_v * 1.38)
     for bar, v, ms, k in zip(bars, vals, ms_vals, keys):
-        sp = "" if k == "stressbank_arm64" else f"  ({wl_b['speedups'][f'arm64_vs_{k}']:.2f}× slower)"
+        if k == "stressbank_arm64":
+            sp = ""
+        else:
+            ratio = wl_b["speedups"][f"arm64_vs_{k}"]
+            sp = f"  ({ratio:.2f}× slower)" if ratio >= 1.0 else f"  ({1.0 / ratio:.2f}× faster)"
         ax.text(
             v + max_v * 0.02, bar.get_y() + bar.get_height() / 2.0,
             f"{v:.1f} M/s · {ms:.1f} ms{sp}",

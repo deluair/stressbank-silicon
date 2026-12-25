@@ -202,7 +202,9 @@ def benchmark_workload(
     arm = last_out["stressbank_arm64"]
     simd = last_out["stressbank_c_simd"]
     scal = last_out["stressbank_c"]
-    parity_vs_simd = float(np.max(np.abs(arm["mc_sys_cet1_min"] - simd["mc_sys_cet1_min"])))
+    diff_simd = np.abs(arm["mc_sys_cet1_min"] - simd["mc_sys_cet1_min"])
+    parity_vs_simd = float(np.max(diff_simd))
+    parity_rel_vs_simd = float(np.max(diff_simd / np.maximum(np.abs(arm["mc_sys_cet1_min"]), 1e-15)))
     parity_vs_scal = float(np.max(np.abs(arm["mc_sys_cet1_min"] - scal["mc_sys_cet1_min"])))
 
     engines = {}
@@ -238,6 +240,7 @@ def benchmark_workload(
         "n_mc": int(inp.n_mc),
         "total_bank_quarter_projections": total_bq_evals,
         "parity_max_abs_mc_sys_cet1_vs_neon_c": parity_vs_simd,
+        "parity_max_rel_mc_sys_cet1_vs_neon_c": parity_rel_vs_simd,
         "parity_max_abs_mc_sys_cet1_vs_scalar_c": parity_vs_scal,
         "engines": engines,
         "speedups": speedups,
